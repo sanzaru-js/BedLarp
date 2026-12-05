@@ -31,3 +31,9 @@ pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
+
+#[inline]
+pub(crate) fn opt_list_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+}
