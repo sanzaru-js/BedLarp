@@ -3,6 +3,16 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.05-amd-3] – 2026-12-05
+
+Same `larp.exe` as 2026.12.05-amd-2; the package changes.
+
+### Added
+- **`gpu_debug = on`** in `options.ini` (`LARP_D3D12_DRED=1`): for each list of commands the runtime
+  keeps how far the card came and the shader programs it ran, so a crash ("device removed",
+  "device hung") names them in `logs\play.log` instead of "no breadcrumbs". Costs some speed;
+  turn it on only to send a log of a crash. Off by default.
+
 ## [2026.12.05-amd-2] – 2026-12-05
 
 Based on gamingwithhomie/larp up to **v1.0.10**.
