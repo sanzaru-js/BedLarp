@@ -37,3 +37,13 @@ pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
+
+#[inline]
+pub(crate) fn opt_release_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_RELEASE_HELD",
+        "non-blocking release_held + run coalescing + COM reaper",
+    )
+}
