@@ -2114,6 +2114,21 @@ pub fn heap_first_lane() -> bool {
     }
 }
 
+/// Whether a pixel program's live-quad test (`quad_live`: helper lanes and quad reads ahead of a
+/// discard) is made: off by default on [`set_host_rdna2`] hosts, on elsewhere;
+/// `LARP_QUAD_LIVE=0|1` overrides. Off, the quad counts as live (as where the test cannot be
+/// made). Why: on AMD RDNA 2 under Windows, `createHandleFromHeap` inside the divergent code that
+/// test makes faulted even with a non-uniform index (a tester's measurements on an RX 6750 XT),
+/// and with heap indices read as one value ([`heap_first_lane`]) an RX 6800 XT still lost the
+/// device some seconds into the world.
+pub fn quad_live_on() -> bool {
+    match std::env::var("LARP_QUAD_LIVE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
 /// where a wave operation in a lane branch is not expected.
 pub(super) fn in_lane_pairs() -> bool {
@@ -6533,7 +6548,7 @@ impl<'a> Lower<'a> {
         }
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
-        if !self.s.pixel || at != Some(self.cur_ir) {
+        if !self.s.pixel || at != Some(self.cur_ir) || !quad_live_on() {
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
