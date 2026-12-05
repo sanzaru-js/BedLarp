@@ -127,7 +127,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if is_radial_wheel_active() {
+    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
         return;
     }
     let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
@@ -542,9 +542,8 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !mnk::enabled() {
-        return;
-    }
+    // (also with mouse and keyboard off at the start: the F10 menu may turn it on; the hook
+    // acts only while it is on, `look_returned`)
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
@@ -554,7 +553,7 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
-    if !mnk::native_mouse_enabled() {
+    if !mnk::native_mouse_allowed() {
         tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0)");
         return;
     }

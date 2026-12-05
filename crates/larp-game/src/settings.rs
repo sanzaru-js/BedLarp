@@ -58,6 +58,8 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
+    DarnerMouse,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -86,6 +88,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
+            Target::DarnerMouse => Some("off"),
         }
     }
 
@@ -105,6 +108,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::DarnerMouse
             | Target::Language => false,
         }
     }
@@ -410,6 +414,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "darner_mouse",
+        page: Page::Picture,
+        label: "Mouse and keyboard (Darner)",
+        about: "The mouse turns the camera 1:1 and keys come from bindings.ini (Darner's format). Click into the window to capture the mouse; F6 lets it go; [ and ] change the sensitivity. Off: the mouse turns the right stick as before.",
+        target: Target::DarnerMouse,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_MNK"),
     },
     Setting {
         key: "scaling_mode",
