@@ -68,8 +68,12 @@ fn var_f32(name: &str) -> Option<f32> {
         .filter(|v| v.is_finite())
 }
 
-static ON: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MNK", "1"));
-static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| *ON && !var_is("LARP_NATIVE_MOUSE", "0"));
+/// Mouse and keyboard is on: `LARP_MNK=1` at the start, then the F10 menu's switch
+/// ([`set_enabled`]).
+static ON: LazyLock<std::sync::atomic::AtomicBool> =
+    LazyLock::new(|| std::sync::atomic::AtomicBool::new(var_is("LARP_MNK", "1")));
+/// The mouse may turn the camera while mouse and keyboard is on (`LARP_NATIVE_MOUSE=0` never).
+static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NATIVE_MOUSE", "0"));
 static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
@@ -84,14 +88,33 @@ static WHEEL_SENS: LazyLock<f32> = LazyLock::new(|| {
         .clamp(0.0005, 0.1)
 });
 
-/// Mouse and keyboard is on (`LARP_MNK=1`).
+/// Mouse and keyboard is on (`LARP_MNK=1`, or the F10 menu's switch).
 pub fn enabled() -> bool {
-    *ON
+    ON.load(Ordering::Relaxed)
+}
+
+/// The F10 menu's switch: mouse and keyboard on or off while the title runs. Off lets the
+/// mouse go at once; the camera hook and the raw mouse input stay in place and only act
+/// while it is on.
+pub fn set_enabled(on: bool) {
+    if ON.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    if !on {
+        on_focus_lost();
+    }
+    tracing::info!(on, "mouse and keyboard: switched in the menu");
 }
 
 /// The mouse turns the camera (on with mouse and keyboard; `LARP_NATIVE_MOUSE=0` off).
 pub fn native_mouse_enabled() -> bool {
-    *NATIVE_MOUSE_ON
+    enabled() && *NATIVE_MOUSE_ALLOWED
+}
+
+/// Whether the camera hook and the raw mouse input are put in place at the start, so the
+/// menu's switch can turn mouse and keyboard on later (`LARP_NATIVE_MOUSE=0`: not).
+pub(crate) fn native_mouse_allowed() -> bool {
+    *NATIVE_MOUSE_ALLOWED
 }
 
 pub fn mouse_sensitivity() -> f32 {
@@ -600,7 +623,7 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
 /// Asks for raw mouse input on the title's window (its own thread).
 pub(crate) fn register_raw_mouse(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_enabled() || hwnd.is_null() {
+    if !native_mouse_allowed() || hwnd.is_null() {
         return;
     }
     // SAFETY: a plain query.
