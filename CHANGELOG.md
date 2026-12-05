@@ -3,6 +3,36 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.05-amd-4] – 2026-12-05
+
+Based on gamingwithhomie/larp **v1.1.0**.
+
+### Fixed
+- **AMD Radeon RX 6000 (RDNA 2) crash** ("device removed", exit -2005270523) a few seconds after
+  entering the world. AMD's Windows driver for RDNA 2 makes a wrong address from a descriptor heap
+  handle whose index is loaded per lane inside a pixel program's divergent code; such indices are
+  now read as one value for the wave first (`heap_first_lane`, `LARP_HEAP_FIRST_LANE`). Found and
+  measured on an RX 6750 XT by a tester. On by default on **every AMD card**: some RX 7000/9000 crashes
+  while playing (a few mesh programs, the gun shop) look the same. Off elsewhere.
+- **Crash logs after a lost device**: a texture stop no longer ends the process before the
+  device-removed data (`gpu_debug = on`) is written to `logs\play.log`. Found by a tester.
+
+### Added
+- **Launcher** (`launcher.cmd`): a window to choose the console (Series X or S), frame rate, the AMD
+  crash fix, mouse and keyboard, shader wave width, FSR frame generation version, sound options and
+  GPU crash data, then start the game. Everything is kept in `options.ini`.
+- **F10 menu: "Mouse and keyboard (Darner)"** on and off while the game runs. `darner_mouse = off` in
+  `options.ini` now means "switch in the menu"; `on` keeps it always on.
+- **`audio_gain` and `audio_reverb`** in `options.ini` (and the launcher), against crackling sound: the
+  reverb and the speakers in the world (TVs, phone calls) quieter, or off. Ideas from the Gimzzy build.
+
+### Changed
+- Upstream **v1.1.0** merged: boat mission fix (the view finish job that spun after the binoculars
+  scene), the interface kept out of frame generation (no HUD ghosting), MVFG frame generation,
+  first-person view (F7), mouse on the world map, key prompts for mouse and keyboard, and more.
+  Upstream's direct mouse camera stays off here; the Darner mouse and keyboard takes the mouse.
+- `mesh_counts` (test build 2) is no longer in `options.ini`: it did not fix the crash.
+
 ## [2026.12.05-amd-3] – 2026-12-05
 
 Same `larp.exe` as 2026.12.05-amd-2; the package changes.
