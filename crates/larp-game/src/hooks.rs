@@ -939,6 +939,32 @@ pub struct ViewItems {
     pub lods: usize,
     pub list_entry: usize,
     pub record_count_at: usize,
+    /// The frame's instance map, which the finish job asks for the slot of
+    /// each listed object whose entity has an item, and asks without an end:
+    /// its probe goes on to the next group until it finds the key, so an
+    /// object the map does not hold keeps the job (and with it the frame)
+    /// turning for ever. Offset in the image of the map's u32 count of
+    /// groups (a power of two); its u32 count of entries follows, its
+    /// groups' address at `map + 8`. A group is `map_group` bytes: 16
+    /// control bytes (the hash's low 7 bits, 0x80 empty), then 16 slots of
+    /// 8 bytes whose u32 key comes first.
+    pub map: usize,
+    pub map_group: usize,
+    /// Where an entry holds the object whose key the job asks for (the
+    /// entity is at `entry_entity_at`).
+    pub entry_object_at: usize,
+    /// The object's key: its pool's index is the byte at `pool_at`; the
+    /// pools' descriptors are eight bytes apart from `pools` (offset in the
+    /// image), each with the pool's base at 0, its u32 stride at
+    /// `pool_stride_at` and the address of its u32 generations at
+    /// `pool_generations_at`. The key is the object's index in the pool (17
+    /// bits), the pool's index (5 bits) above it and the index's
+    /// generation shifted left by five in the top ten bits; an entry
+    /// without an object has key 0x1FFFF.
+    pub pool_at: usize,
+    pub pools: usize,
+    pub pool_stride_at: usize,
+    pub pool_generations_at: usize,
 }
 
 /// The frame heaps as the title's globals hold them (offsets in the image),
@@ -1762,6 +1788,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             lods: 4,
             list_entry: 4,
             record_count_at: 32,
+            map: 0x876_FC48,
+            map_group: 0x90,
+            entry_object_at: 0,
+            pool_at: 0x30,
+            pools: 0xABB_E7C0,
+            pool_stride_at: 8,
+            pool_generations_at: 0x28,
         },
         frame_heaps: FrameHeapGlobals {
             base: 0x77A_E310,
