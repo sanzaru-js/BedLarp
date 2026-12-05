@@ -1524,7 +1524,7 @@ fn create() -> windows::core::Result<Host> {
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RDNA 2 (no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE); rdna2: no byte offset views"
             );
         }
         tracing::info!("host device: D3D12 device made");

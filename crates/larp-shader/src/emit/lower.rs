@@ -2094,7 +2094,9 @@ pub fn set_host_rdna2(on: bool) {
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on AMD hosts (RDNA 2 needs it; RX 7000/9000 cards lost the device the same
+/// way in a few programs, and one got past it with it on), else off;
+/// `LARP_HEAP_FIRST_LANE=0|1` overrides.
 ///
 /// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
 /// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
@@ -2108,10 +2110,7 @@ pub fn heap_first_lane() -> bool {
     match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        }
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
