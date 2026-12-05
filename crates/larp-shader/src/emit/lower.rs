@@ -1973,6 +1973,26 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
+/// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
+/// without affecting NVIDIA GPUs.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
+/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
+/// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
+/// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
+pub fn bvh_fences_enabled() -> bool {
+    match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -6986,7 +7006,16 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if let Some(live) = live {
-            let r = match &inst.fields {
+            // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
+        // Darner builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
+        let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
                     self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
                     return Ok(());
@@ -7007,6 +7036,15 @@ impl<'a> Lower<'a> {
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
+        // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
+        // Darner builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
         }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -7146,6 +7184,14 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
+    /// writes visible across all thread groups before subsequent accesses.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
