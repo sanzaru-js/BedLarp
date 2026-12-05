@@ -3,6 +3,28 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.05-amd-4.2] – 2026-12-05
+
+Back to the base that worked: **2026.12.05-amd-3 with the RX 6000 fix of test build 3**. amd-4 and
+amd-4.1 (upstream v1.1.0 merged) left characters drawn as their hair alone for some players and are
+withdrawn; their changes come back one at a time once that is found. Built on gamingwithhomie/larp
+v1.0.10.
+
+### Fixed
+- **AMD Radeon RX 6000 (RDNA 2) crash** ("device removed", exit -2005270523) a few seconds after
+  entering the world: descriptor heap indices are read as one value for the wave before their handle
+  is made (`heap_first_lane`, `LARP_HEAP_FIRST_LANE`). On by default on RX 6000 (AMD cards without
+  byte offset views); `on` in `options.ini` (or the launcher) also on other AMD cards, which helped an
+  RX 9000 that crashed at the gun shop. Found and measured on an RX 6750 XT by a tester.
+
+### Added
+- **Launcher** (`launcher.cmd`): a window to pick the console, frame rate, the AMD crash fix, mouse and
+  keyboard, shader wave width, FSR frame generation version and GPU crash data, then start the game;
+  it can also zip the logs for a bug report. Everything is kept in `options.ini`.
+- `logs\system.log` at each start: graphics card and driver, CPU, RAM, Windows (no user names).
+- `mesh_counts = exact` (`LARP_MESH_COUNTS`), a test switch ported from Darner; off, it did not fix
+  the RX 6000 crash.
+
 ## [2026.12.05-amd-3] – 2026-12-05
 
 Same `larp.exe` as 2026.12.05-amd-2; the package changes.
