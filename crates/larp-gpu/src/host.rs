@@ -1509,10 +1509,22 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
+        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RDNA 2 (no byte offset                  views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
             );
         }
         tracing::info!("host device: D3D12 device made");

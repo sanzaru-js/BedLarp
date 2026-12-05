@@ -76,6 +76,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::heap_first_lane()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
