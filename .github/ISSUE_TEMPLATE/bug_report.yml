@@ -1,0 +1,54 @@
+name: Crash or bug report
+description: The game crashes, shows something wrong, or does not start.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Before you attach a log: **it is public**. play.log contains your folder paths (for example `C:\Users\YourName\...`). Replace your name in it if you don't want it shown.
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: The release you use (for example v2026.12.05-amd-4.1). BUILD.txt in the package names it.
+    validations:
+      required: true
+  - type: input
+    id: card
+    attributes:
+      label: Graphics card and driver
+      description: For example "RX 6800 XT, Adrenalin 26.11.2".
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM, Windows version
+      description: For example "Ryzen 5 5600X, 32 GB, Windows 11 24H2".
+  - type: dropdown
+    id: console
+    attributes:
+      label: Console
+      options:
+        - Xbox Series X
+        - Xbox Series S
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you did, what you saw, where in the game, after how long. The exit code from the console window if there is one (for example exit -2005270523).
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: options.ini
+      description: Paste your options.ini, or the lines you changed.
+      render: ini
+  - type: textarea
+    id: log
+    attributes:
+      label: logs\play.log
+      description: For a crash, set "GPU crash data" to On in the launcher (gpu_debug = on), play until it crashes, close the window, then drag logs\play.log into this field.
+    validations:
+      required: true
