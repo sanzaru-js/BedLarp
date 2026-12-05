@@ -53,6 +53,7 @@ pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
@@ -74,7 +75,9 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub(crate) mod hudless;
 mod host;
+pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

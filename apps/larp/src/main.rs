@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
+mod host_name;
 mod inspect;
 mod mips;
 mod mods;
@@ -33,7 +34,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
-    /// Display language (e.g. en, de, fr, pl, tr, zh-CN, zh-TW, auto).
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
     #[arg(long, global = true, value_name = "TAG")]
     lang: Option<String>,
     #[command(subcommand)]
@@ -213,9 +214,10 @@ fn main() -> Result<()> {
             title_args,
         } => {
             if execute {
+                // Before anything that can pull a mod in (see `host_name::apply`).
+                let host = host_name::apply();
                 advisor::check();
-                mods::load_mfg();
-                mods::load_mods();
+                mods::load_all(host);
             }
             run::run(
                 &exe,

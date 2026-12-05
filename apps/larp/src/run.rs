@@ -143,6 +143,15 @@ pub fn run(
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
+            
+            if style == larp_game::prompts::Style::KeyCaps
+                && larp_hle::modules::gameinput::mouse::mnk_enabled()
+            {
+                larp_game::prompts::use_bound_keys(
+                    larp_hle::modules::gameinput::mouse::bound_keys(),
+                );
+            }
+            
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
@@ -191,7 +200,11 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

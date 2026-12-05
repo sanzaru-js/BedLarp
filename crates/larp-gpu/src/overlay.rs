@@ -521,7 +521,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
 /// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
+fn picture(place: Place, drawn: u64, draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>) -> Option<(u64, Picture, u32)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -530,8 +530,76 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
         }
         (*number, panel.clone())
     };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    let (picture, inset) = draw(&panel)?;
+    Some((number, picture, inset))
+}
+
+/// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
+/// the window stretches the swap chain's buffer to another shape (a monitor wider than
+/// 16:9), and the title's picture is drawn narrower to make up for it
+/// (`planes::aspect_viewport`); so is a panel, or the window would stretch it.
+fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
+    let (w, h) = (picture.width as usize, picture.height as usize);
+    let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
+    let nh = ((h as f32 * fy).round() as usize).clamp(1, h.max(1));
+    if nw == w && nh == h {
+        return picture;
+    }
+    // Each of `to` taking the mean of the `from` it covers, along one axis.
+    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+        let step = from as f32 / to as f32;
+        (0..to)
+            .map(|i| {
+                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                (a.floor() as usize..(b.ceil() as usize).min(from))
+                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
+                    .filter(|&(_, wt)| wt > 0.0)
+                    .map(|(j, wt)| (j, wt / step))
+                    .collect()
+            })
+            .collect()
+    }
+    let (wx, wy) = (weights(w, nw), weights(h, nh));
+    let mut across = vec![[0f32; 3]; nw * h];
+    for y in 0..h {
+        for (x, taps) in wx.iter().enumerate() {
+            let mut sum = [0f32; 3];
+            for &(j, wt) in taps {
+                let p = picture.pixels[y * w + j];
+                for n in 0..3 {
+                    sum[n] += f32::from(p[n]) * wt;
+                }
+            }
+            across[y * nw + x] = sum;
+        }
+    }
+    let mut pixels = vec![[0u8; 3]; nw * nh];
+    for (y, taps) in wy.iter().enumerate() {
+        for x in 0..nw {
+            let mut sum = [0f32; 3];
+            for &(j, wt) in taps {
+                let p = across[j * nw + x];
+                for n in 0..3 {
+                    sum[n] += p[n] * wt;
+                }
+            }
+            pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    Picture { width: nw as u32, height: nh as u32, pixels }
+}
+
+/// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
+/// the window's stretch gives it back its shape, in 4096ths: `(4096, 4096)` when the
+/// window has the buffer's shape.
+fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
+    match crate::planes::aspect_viewport([width, height]) {
+        Some(vp) if width > 0 && height > 0 => (
+            ((vp.Width / width as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
+            ((vp.Height / height as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
+        ),
+        _ => (4096, 4096),
+    }
 }
 
 pub(crate) use copy::record;
@@ -543,14 +611,14 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
     /// it. A changed panel is drawn into a new buffer; the one before lives
     /// on with the lists that copy from it.
     struct Drawn {
-        output: (u32, u32, i32),
+        output: (u32, u32, i32, (u32, u32)),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
@@ -621,23 +689,30 @@ mod copy {
         place: Place,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let output = (width, height, format.0);
+        let sq = squeeze_of(width, height);
+        let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
-        let look_of = |panel: &Panel| match place {
-            Place::Middle => {
-                let s = scale(panel, width, height);
-                (s > 0).then(|| Look::menu(s))
-            }
-            Place::Corner | Place::Top => {
-                let look = Look::corner(corner_scale(height));
-                let (w, h) = size(panel, &look);
-                (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
-            }
+        let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let draw = |panel: &Panel| {
+            let (picture, inset) = match place {
+                Place::Middle => {
+                    let s = scale(panel, width, height);
+                    (s > 0).then_some(())?;
+                    (raster(panel, Look::menu(s)), 0)
+                }
+                Place::Corner | Place::Top => {
+                    let look = Look::corner(corner_scale(height));
+                    let (w, h) = size(panel, &look);
+                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                    (raster(panel, look), look.px(CORNER_INSET))
+                }
+            };
+            Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        if let Some((number, picture, inset)) = picture(place, d.number, draw) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -656,7 +731,7 @@ mod copy {
             unsafe { encode(&picture, texel, data, pitch as usize) };
             d.buffer = Some((resource, footprint));
             d.number = number;
-            d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            d.inset = inset;
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;

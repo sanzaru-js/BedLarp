@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
@@ -22,6 +22,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+pub const FIRST_PERSON: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -77,7 +79,8 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
+/// Whether the menu is shown (mouse and keyboard lets the mouse go and the map's mouse stays out
+/// of the way while it is).
 pub fn is_open() -> bool {
     state().as_ref().is_some_and(|s| s.menu.open)
 }
@@ -92,6 +95,15 @@ pub fn input(held: u32, anything: bool) -> bool {
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if pressed & FIRST_PERSON != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Its choices are off, on.
+        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);

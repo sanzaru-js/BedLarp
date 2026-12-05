@@ -581,3 +581,16 @@ pub unsafe fn install(base: usize) {
         }
     }
 }
+
+/// Upstream's direct mouse camera (`LARP_MOUSE_CAMERA=direct`, `gameinput::mouse`) is not
+/// used here: the camera hook above (mouse and keyboard, `LARP_MNK=1`) takes the mouse. These
+/// keep its callers as they were: no motion is taken, so the mouse turns the right stick.
+pub fn add_motion(_dx: i32, _dy: i32) {}
+
+/// See [`add_motion`].
+pub fn clear_motion() {}
+
+/// See [`add_motion`]: never live, so `gameinput::mouse` keeps the right stick.
+pub fn camera_live() -> bool {
+    false
+}
