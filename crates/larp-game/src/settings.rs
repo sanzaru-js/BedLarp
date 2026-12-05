@@ -77,7 +77,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::Language => Some("auto"),
+            Target::Language => Some("English"),
         }
     }
 
