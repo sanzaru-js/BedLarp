@@ -77,6 +77,11 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
+/// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
+pub fn is_open() -> bool {
+    state().as_ref().is_some_and(|s| s.menu.open)
+}
+
 /// The menu's share of a poll of the input: `held`, the actions held now,
 /// and whether anything at all is pressed. True if the title is to get no
 /// input from this poll.

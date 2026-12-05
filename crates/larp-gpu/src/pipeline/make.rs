@@ -1028,11 +1028,12 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
+/// The progress panel: the count, a bar under it, and what to do meanwhile.
 fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 50;
     let title = larp_core::i18n::text("overlay.compiling_pipelines");
+    const HINT: &str = "You can continue once the pipelines are compiled.";
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
@@ -1047,6 +1048,7 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
         ],
     }
 }

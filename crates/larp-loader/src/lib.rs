@@ -27,6 +27,7 @@ mod detour;
 mod hooks;
 pub mod prepare;
 mod after;
+pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;

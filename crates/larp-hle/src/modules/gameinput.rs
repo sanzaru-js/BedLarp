@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod mnk;
 pub mod mouse;
 mod playstation;
 mod script;
@@ -729,7 +730,15 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        // With mouse and keyboard on (`mnk`) the keys and the mouse always
+        // press the pad, a host pad or not.
+        let typed = if mnk::enabled() {
+            mnk::pad(&keys)
+        } else if HOST_PAD_USED.load(Ordering::Relaxed) {
+            PadState::default()
+        } else {
+            fallback(&keys)
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
