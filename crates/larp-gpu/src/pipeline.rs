@@ -94,7 +94,11 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_hashed(stage, bytes, blake3::hash(bytes))
+}
+
+/// `full` was computed from these bytes, not from a pipeline's short recorded name.
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)

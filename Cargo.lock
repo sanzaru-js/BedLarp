@@ -259,6 +259,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "larp-core",
  "larp-formats",
  "larp-pipeline",
  "larp-shader",
@@ -274,6 +275,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "larp-core",
  "larp-formats",
  "larp-game",
  "larp-gpu",

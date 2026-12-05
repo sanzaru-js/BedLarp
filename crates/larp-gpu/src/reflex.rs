@@ -151,11 +151,13 @@ pub fn set(mode: Mode) {
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
     if GIVEN.load(Relaxed) != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+        return larp_core::i18n::text("status.reflex_next_frame").to_owned();
     }
     match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
+        Some(Err(why)) if wanted != Mode::Off as u8 => larp_core::i18n::format("status.not_there", &[why]),
+        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => {
+            larp_core::i18n::text("status.reflex_refused").to_owned()
+        }
         _ => String::new(),
     }
 }

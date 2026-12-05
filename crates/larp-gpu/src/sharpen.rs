@@ -467,19 +467,23 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
     if strength() <= 0.0 {
-        return "Off.".to_owned();
+        return larp_core::i18n::text("status.sharpen_off").to_owned();
     }
     if let Some(why) = GIVEN_UP.get() {
-        return format!("NVIDIA Image Scaling failed: {why}.");
+        return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
     }
     match crate::dlss::upscaler() {
         crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
-            format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
+            let mode = if HDR.load(Relaxed) {
+                larp_core::i18n::text("status.sharpen_mode_hdr")
+            } else {
+                "SDR"
+            };
+            larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
         }
-        crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
-        crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
-        _ => "The title's own upscaler is not sharpened.".to_owned(),
+        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
+        _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
 }
 

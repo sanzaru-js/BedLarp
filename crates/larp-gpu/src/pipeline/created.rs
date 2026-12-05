@@ -252,11 +252,14 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     }
     let disk = disk.get_or_insert_with(|| {
         let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+        let mut shaders = HashSet::new();
+        let shaders_whole = visit_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(), |hash, _| {
+            shaders.insert(hash.to_hex()[..16].to_owned());
+        });
         Disk {
             keys: records.iter().map(Listed::key).collect(),
             whole,
-            shaders: stored.into_keys().collect(),
+            shaders,
             shaders_whole,
             quads: quads(),
         }
@@ -309,27 +312,41 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     Some(Ok((count, disk.keys.len())))
 }
 
-/// The stored containers of a file's bytes by their hash as logged, and
-/// the length up to the last whole one.
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
-    let mut stored = HashMap::new();
+/// Visit only complete records, hashing each container once from its actual bytes.
+fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
-        return (stored, 0);
+        return 0;
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
-        stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+        visit(blake3::hash(container), container);
     }
-    (stored, whole as u64)
+    whole as u64
 }
 
-/// The container of every shader a listed creation names, by its hash as
-/// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+pub(crate) fn container_bytes() -> Vec<u8> {
+    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+}
+
+/// The listed thread owns this index. Many recipes name the same shader: a
+/// repeat should neither hash its bytes again nor contend with live creations.
+pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+
+impl<'a> ListedShaders<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        let mut entries = HashMap::new();
+        visit_shaders(bytes, |full, container| {
+            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        });
+        Self(entries)
+    }
+
+    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+        let (full, bytes, held) = self.0.get_mut(short)?;
+        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+    }
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
@@ -483,4 +500,55 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {
+        let data = b"synthetic listed shader";
+        let mut file = SHADERS_TAG.to_vec();
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(data);
+        let whole = file.len();
+        file.extend_from_slice(&12u32.to_le_bytes());
+        file.push(9);
+        let mut count = 0;
+        assert_eq!(visit_shaders(&file, |_, _| count += 1), whole as u64);
+        assert_eq!(count, 1);
+        let live = super::super::shader("pixel", data);
+        let mut stored = ListedShaders::new(&file);
+        assert!(stored.resolve("pixel", "not in the file").is_none());
+        for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve("pixel", &live.hash).unwrap())); }
+    }
+
+    #[test]
+    #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn compare_listed_shader_resolution() {
+        use std::time::Instant;
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let recipes = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut expected = None;
+        for fast in [false, true, true, false] {
+            let began = Instant::now();
+            let mut stored = ListedShaders::new(&bytes);
+            let mut used = 0;
+            let mut fingerprint = blake3::Hasher::new();
+            for r in &recipes {
+                for (stage, short) in &r.shaders {
+                    let s = if fast { stored.resolve(stage, short).unwrap() }
+                        else { super::super::shader(stage, stored.0.get(short).unwrap().1) };
+                    fingerprint.update(s.stage.as_bytes());
+                    fingerprint.update(s.hash.as_bytes());
+                    used += 1;
+                }
+            }
+            let digest = fingerprint.finalize();
+            assert_eq!(expected.get_or_insert(digest), &digest);
+            println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 }

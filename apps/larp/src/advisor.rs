@@ -20,20 +20,14 @@ pub fn check() {
         .unwrap_or_else(|| "larp.exe".to_owned());
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!(
-                "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes)."
-            );
-            eprintln!(
-                "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048"
-            );
+            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
         }
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!(
-            "[advisor] Desktop RAM is running at {configured} MT/s (rated {rated} MT/s — XMP/EXPO appears off in BIOS)."
-        );
+        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
 }
 

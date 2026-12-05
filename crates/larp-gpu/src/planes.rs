@@ -107,7 +107,9 @@ pub fn exposure_status() -> String {
     if ev.abs() <= 1e-4 {
         String::new()
     } else {
-        format!("Active: {ev:+.2} EV ({:.2}x linear brightness).", ev.exp2())
+        let sign_ev = format!("{ev:+.2}");
+        let mul = format!("{:.2}", ev.exp2());
+        larp_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
     }
 }
 

@@ -245,24 +245,25 @@ pub fn status() -> String {
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
-        Err(why) => return format!("Not there: {why}."),
+        Err(why) => return larp_core::i18n::format("status.not_there", &[&why]),
     };
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
+        return larp_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
-        format!("{}: taken at the title's next present.", generator.name())
+        larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
         match generator {
-            Generator::Dlss => format!("DLSS generates {count} to each frame ({}x).", count + 1),
-            Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
+            Generator::Dlss => larp_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
+            Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
         }
     };
     if asked > most {
-        said.push_str(&format!(" Its most is {}x.", most + 1));
+        said.push(' ');
+        said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
     }
     said
 }

@@ -361,45 +361,76 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         y += rh;
     }
+    let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+        let mut col = column;
+        for c in text.chars() {
+            let cw = larp_core::i18n::char_width(c) as u32 * big;
+            if col + cw > u32::from(panel.columns) {
                 break;
             }
             if c == ' ' {
+                col += cw;
                 continue;
             }
-            let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
-            // The picture's pixels for one of the glyph's.
-            let k = look.scale * big as f32;
-            let (x0, y0) = (px(left), px(top));
-            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-            let y1 = px(top + GLYPH_H * big).min(height);
-            for y in y0..y1 {
-                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
-                for x in x0..x1 {
-                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
-                    let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
-                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+            if c.is_ascii() {
+                let glyph = font::glyph(c);
+                let left = look.margin + col * CELL_W + big;
+                // The picture's pixels for one of the glyph's.
+                let k = look.scale * big as f32;
+                let (x0, y0) = (px(left), px(top));
+                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+                let y1 = px(top + GLYPH_H * big).min(height);
+                for y in y0..y1 {
+                    let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+                    for x in x0..x1 {
+                        let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+                        let mut cover = 0.0f32;
+                        for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                            let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                            for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                                if glyph[gy][gx] {
+                                    cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                                }
+                            }
+                        }
+                        let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            let at = (y * width + x) as usize;
+                            let under = pixels[at];
+                            pixels[at] = std::array::from_fn(|n| {
+                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+                            });
+                        }
+                    }
+                }
+            } else {
+                let left = look.margin + col * CELL_W;
+                let (x0, y0) = (px(left), px(top));
+                let cell_w_px = px(cw * CELL_W).max(1);
+                let cell_h_px = px(GLYPH_H * big).max(1);
+                if let Some(mask) = font::rasterize_unicode(c, cell_w_px, cell_h_px, is_zh_tw) {
+                    let x1 = (x0 + cell_w_px).min(width);
+                    let y1 = (y0 + cell_h_px).min(height);
+                    for y in y0..y1 {
+                        let my = (y - y0) as usize;
+                        for x in x0..x1 {
+                            let mx = (x - x0) as usize;
+                            let alpha = mask[my * cell_w_px as usize + mx];
+                            if alpha > 0 {
+                                let cover = f32::from(alpha) / 255.0;
+                                let at = (y * width + x) as usize;
+                                let under = pixels[at];
+                                pixels[at] = std::array::from_fn(|n| {
+                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
+                                        as u8
+                                });
                             }
                         }
                     }
-                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
-                    if cover > 0.0 {
-                        let at = (y * width + x) as usize;
-                        let under = pixels[at];
-                        pixels[at] = std::array::from_fn(|n| {
-                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                        });
-                    }
                 }
             }
+            col += cw;
         }
     }
     Picture {

@@ -184,21 +184,28 @@ pub fn live() -> bool {
 /// when what is asked is taken; empty with nothing to say.
 pub fn status() -> String {
     if let Some(why) = NOT_USED.get() {
-        return format!("Not there: {why}.");
+        return larp_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
     if matches!(asked, DLSS | FSR) && !ready(asked) {
-        let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
-        said.push(format!("{} not there: {why}.", name(asked)));
+        let why = MISSING[asked as usize - 1]
+            .get()
+            .map(String::as_str)
+            .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
+        said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
     match TAKEN.load(Relaxed) {
         taken if taken != NOT_TAKEN && taken != asked_for() => {
-            said.push(if live() { "Waits for the title's frame reset." } else { "Taken at the next start." }.to_owned());
+            let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
+            said.push(larp_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
+            DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+            FSR => said.push(match crate::fsr::version() {
+                Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
+                None => larp_core::i18n::text("status.fsr_answers").to_owned(),
+            }),
             _ => {}
         },
     }

@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod destinations;
 mod stats;
 mod store;
 
@@ -363,6 +364,7 @@ const STAGING: u64 = 32 << 20;
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
+    destinations: destinations::Destinations,
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
@@ -428,6 +430,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
+                    destinations: Default::default(),
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
@@ -559,7 +562,7 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -666,12 +669,15 @@ fn close_lane(id: u64) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
+    for command in lane.unsubmitted.drain(..) {
+        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+    }
+    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -722,14 +728,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
-    let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    scheduler.lock().destinations.meets(at, len)
 }
 
 // Request options.
@@ -862,9 +861,11 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    let Some(lane) = lanes.lanes.get_mut(&id) else {
+    let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
+    let Some(lane) = queues.get_mut(&id) else {
         return;
     };
+    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
 }
 
@@ -1228,5 +1229,52 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn queue_for_test() -> *mut Instance<Queue> {
+        let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
+        raw.cast()
+    }
+
+    #[test]
+    fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        let (a, b) = (queue_for_test(), queue_for_test());
+        let mut bytes = [0u8; 96];
+        let source = [1u8; 32];
+        let at = bytes.as_ptr() as usize;
+        let r = Request {
+            options: MEMORY_SOURCE, destination: bytes.as_mut_ptr().cast(), _page_offset: 0, destination_size: 32,
+            source: source.as_ptr().cast(), offset: 0, source_size: 32, intermediate_size: 0, tag: 0, name: std::ptr::null(),
+        };
+        enqueue_request(a, &r);
+        enqueue_request(b, &r);
+        enqueue_request(b, &Request { destination: bytes[64..].as_mut_ptr().cast(), ..r });
+        assert!(destination_in_flight(at + 64, 32));
+
+        let scheduler = scheduler().unwrap();
+        let job = {
+            let mut lanes = scheduler.lock();
+            // SAFETY: the test holds its newly created queue until `release`.
+            let id = unsafe { (*a).state.id };
+            lanes.submit(id);
+            assert!(lanes.destinations.meets(at, 32));
+            let job = lanes.start().expect("the submitted read");
+            assert_eq!(job.lane, id);
+            job
+        };
+        close(b);
+        assert!(!destination_in_flight(at + 64, 32));
+        assert!(destination_in_flight(at + 31, 1));
+        scheduler.lock().finish(&job, Err(E_INVALIDARG));
+        assert!(!destination_in_flight(at, 32));
+        release(a);
+        release(b);
     }
 }

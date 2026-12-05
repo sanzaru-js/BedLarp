@@ -132,13 +132,32 @@ pub(super) fn values(setting: &Setting) -> String {
     out
 }
 
-/// When a change takes effect, as the file's comments and the menu say it.
+/// When a change takes effect, as the file's comments say it (always English).
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
         When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
+}
+
+/// Localised version of [`when`] for the F10 overlay menu.
+pub(super) fn when_localized(when: When) -> String {
+    match when {
+        When::Now => larp_core::i18n::text("menu.effect.now").to_owned(),
+        When::Reset => larp_core::i18n::text("menu.effect.reset").to_owned(),
+        When::Start(why) => larp_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
+    }
+}
+
+fn localize_start_reason(why: &str) -> &str {
+    let key = match why {
+        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
+        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        _ => return why,
+    };
+    larp_core::i18n::text(key)
 }
 
 /// The file as it is written when there is none: every option at its
