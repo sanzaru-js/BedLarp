@@ -772,9 +772,14 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
-static RETIRED_RELEASE: Mutex<Vec<(u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
+static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+/// Approximate upload bytes currently queued in `larp-reaper`; batches that
+/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
-pub(crate) fn retire_release<T: Send + 'static>(object: T) {
+pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
@@ -785,14 +790,14 @@ pub(crate) fn retire_release<T: Send + 'static>(object: T) {
     RETIRED_RELEASE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Box::new(object)));
+        .push((started, bytes, Box::new(object)));
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, Box<dyn std::any::Any + Send>)>>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<(u64, Box<dyn std::any::Any + Send>)>>>> =
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, Box<dyn std::any::Any + Send>)>>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
@@ -803,8 +808,11 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, Box<dyn 
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                while let Ok(batch) = rx.recv() {
+                while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
+                    if bytes != 0 {
+                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                    }
                 }
             })
             .ok()
@@ -816,8 +824,8 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, Box<dyn 
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled,
-/// falling back to inline drop if the queue is full.
+/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
+/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -832,27 +840,44 @@ fn bury(finished: u64) {
         }
     };
     drop(done);
-    let release_done: Vec<(u64, Box<dyn std::any::Any + Send>)> = {
+    let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|(at, _)| *at <= finished);
+            .partition(|(at, ..)| *at <= finished);
         *retired = keep;
         done
     };
     if release_done.is_empty() {
         return;
     }
+    let batch_bytes = release_done
+        .iter()
+        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
+        && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
-        && let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) =
-            tx.try_send(release_done)
     {
-        drop(batch);
+        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
+        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+            if let Err(
+                std::sync::mpsc::TrySendError::Full((bytes, batch))
+                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+            ) = tx.try_send((batch_bytes, release_done))
+            {
+                if bytes != 0 {
+                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                drop(batch);
+            }
+            return;
+        }
+        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
+    drop(release_done);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -6216,11 +6241,15 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
+            let mut retired_bytes: usize = pieces
+                .iter()
+                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
             let mut retired_up: Vec<ID3D12Resource> = Vec::new();
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
+                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -6228,12 +6257,13 @@ impl Host {
             if let Some((queued, _buffer)) = heap {
                 for q in queued {
                     if q.arena.is_none() {
+                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
                 }
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release((pieces, retired_up, retired_shadows));
+                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
         if owned.is_empty() {
@@ -6274,14 +6304,16 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
         }
         if !retired_up.is_empty() {
-            retire_release(retired_up);
+            retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
     }
@@ -6433,7 +6465,9 @@ impl Host {
         if runs.is_empty() {
             return;
         }
-        let emit_run = |list: &ID3D12GraphicsCommandList, run: &mut [usize]| unsafe {
+        let emit_run = |list: &ID3D12GraphicsCommandList,
+                        run: &mut [usize],
+                        local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
             if opt {
                 if run.len() > 2 {
                     run.sort_unstable_by_key(|&i| {
@@ -6449,7 +6483,8 @@ impl Host {
                     let from_raw = first.from.as_raw();
                     while i + 1 < run.len() {
                         let next = &copies[run[i + 1]];
-                        if next.to.as_raw() == to_raw
+                        if next.class as usize == first.class as usize
+                            && next.to.as_raw() == to_raw
                             && next.from.as_raw() == from_raw
                             && first.at + len == next.at
                             && first.offset + len == next.offset
@@ -6461,12 +6496,16 @@ impl Host {
                         }
                     }
                     list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
+                    local[2 * first.class as usize] += 1;
+                    local[2 * first.class as usize + 1] += len;
                     i += 1;
                 }
             } else {
                 for &idx in run.iter() {
                     let copy = &copies[idx];
                     list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
+                    local[2 * copy.class as usize] += 1;
+                    local[2 * copy.class as usize + 1] += copy.len;
                 }
             }
         };
@@ -6487,6 +6526,7 @@ impl Host {
                     NumBarriers: 1,
                     Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
                 };
+                let mut local = [0u64; 2 * COPY_CLASSES];
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
                 // enhanced barrier orders overlapping runs on a COPY queue.
@@ -6496,7 +6536,7 @@ impl Host {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
-                            emit_run(&list, run);
+                            emit_run(&list, run, &mut local);
                         }
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6507,14 +6547,6 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
-                let mut local = [0u64; 2 * COPY_CLASSES];
-                for run in &runs {
-                    for &i in run {
-                        let copy = &copies[i];
-                        local[2 * copy.class as usize] += 1;
-                        local[2 * copy.class as usize + 1] += copy.len;
-                    }
-                }
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -6531,11 +6563,12 @@ impl Host {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
+            let mut local = [0u64; 2 * COPY_CLASSES];
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, run);
+                    emit_run(&list, run, &mut local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -6545,11 +6578,6 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
-            let mut local = [0u64; 2 * COPY_CLASSES];
-            for copy in run.iter().map(|&i| &copies[i]) {
-                local[2 * copy.class as usize] += 1;
-                local[2 * copy.class as usize + 1] += copy.len;
-            }
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
