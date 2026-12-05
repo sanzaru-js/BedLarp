@@ -511,10 +511,9 @@ impl HostHeap {
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
-            strides_held: if strides.is_some() {
-                (0..larp_shader::emit::SLOT_STRIDES_COUNT as usize)
-                    .map(|_| std::sync::atomic::AtomicU32::new(0))
-                    .collect()
+            strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
+                let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
+                (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
             } else {
                 Box::new([])
             },
@@ -1300,13 +1299,11 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
-            let write_wc = if opt {
-                self.strides_held[index as usize]
-                    .swap(stride_val, std::sync::atomic::Ordering::Relaxed)
-                    != stride_val
+            let write_wc = if opt
+                && let Some(held) = self.strides_held.get(index as usize)
+            {
+                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
             } else {
-                self.strides_held[index as usize]
-                    .store(stride_val, std::sync::atomic::Ordering::Relaxed);
                 true
             };
             if write_wc {

@@ -401,52 +401,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                                 }
                             }
                         }
-                        Held::Run(mut lists, mut order, mut after) => {
-                            // When enabled, coalesce consecutive ready `Held::Run`
-                            // parts separated only by already-met waits into a single
-                            // `execute_late` submission (stopping at unmet waits or signals).
-                            if crate::perf_flags::opt_release_held() {
-                                loop {
-                                    let mut next_run_at = None;
-                                    let mut extra_after = after;
-                                    extra_after.fill(0);
-                                    for (idx, item) in held.iter().enumerate() {
-                                        match item {
-                                            Held::Wait(fence, value) => {
-                                                if !all && crate::fence::value(*fence as This) < *value {
-                                                    break;
-                                                }
-                                            }
-                                            Held::Value(wait) => match value_met(wait) {
-                                                None if !all => break,
-                                                Some(m) => {
-                                                    for (b, a) in extra_after.iter_mut().zip(m) {
-                                                        *b = (*b).max(a);
-                                                    }
-                                                }
-                                                None => {}
-                                            },
-                                            Held::Run(..) => {
-                                                next_run_at = Some(idx);
-                                                break;
-                                            }
-                                            Held::Signal(..) => break,
-                                        }
-                                    }
-                                    let Some(idx) = next_run_at else { break };
-                                    for _ in 0..idx {
-                                        let _ = held.remove(0);
-                                    }
-                                    if let Held::Run(lists2, order2, after2) = held.remove(0) {
-                                        let base = lists.len();
-                                        lists.extend(lists2);
-                                        order.extend(order2.into_iter().map(|i| i + base));
-                                        for (b, (a, e)) in after.iter_mut().zip(after2.into_iter().zip(extra_after)) {
-                                            *b = (*b).max(a).max(e);
-                                        }
-                                    }
-                                }
-                            }
+                        Held::Run(lists, order, after) => {
                             // Diagnostics: the fed heap's check names the
                             // lists a released part (`crate::heapfeed::Released`).
                             #[cfg(feature = "diagnostics")]
@@ -682,12 +637,20 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed_held::<Queue, _>(this, || {
+    let mut held_releasing = false;
+    let count = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
+        held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
         (one, waiting)
-    })
+    });
+    // Hand off any speculative rescan that saw `RELEASING` busy while this
+    // queue was being destroyed.
+    if held_releasing && RECHECK.load(Ordering::SeqCst) {
+        release_held(false, Releaser::Queue);
+    }
+    count
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue

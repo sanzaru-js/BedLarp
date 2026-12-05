@@ -44,6 +44,6 @@ pub(crate) fn opt_release_held() -> bool {
     env_bool(
         &ON,
         "LARP_OPT_RELEASE_HELD",
-        "non-blocking release_held + run coalescing + COM reaper",
+        "non-blocking release_held + bounded COM reaper",
     )
 }
