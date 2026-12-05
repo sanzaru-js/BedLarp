@@ -14,6 +14,9 @@ Based on gamingwithhomie/larp **v1.1.0**.
   now read as one value for the wave first (`heap_first_lane`, `LARP_HEAP_FIRST_LANE`). Found and
   measured on an RX 6750 XT by a tester. On by default on **every AMD card**: some RX 7000/9000 crashes
   while playing (a few mesh programs, the gun shop) look the same. Off elsewhere.
+- **RX 6000 (RDNA 2), the second fault** some seconds into the world (seen on an RX 6800 XT with the
+  first fix): pixel programs no longer make their live-quad test on RX 6000 (`LARP_QUAD_LIVE`, off by
+  default there, unchanged elsewhere). Not yet confirmed on RDNA 2.
 - **Crash logs after a lost device**: a texture stop no longer ends the process before the
   device-removed data (`gpu_debug = on`) is written to `logs\play.log`. Found by a tester.
 
