@@ -20,7 +20,8 @@
 //! - the keys: Darner's stand-in table (WASD move, I/J/K/L look, Z/C
 //!   triggers, Space, R, Shift and Ctrl, the letters by where they are on
 //!   the keyboard) plus `bindings.ini` (`LARP_MNK_BINDINGS`, Darner's file
-//!   format; Darner's own default when unset): a key the file binds drives
+//!   format; unset: `bindings.ini` in the package's folder or `bin\`, else
+//!   Darner's own default): a key the file binds drives
 //!   only what the file says. `LARP_BINDINGS_ONLY=1`: the file's keys alone.
 //!   In the driver's seat W and S are throttle and brake (RT, LT);
 //! - the weapon wheel: while it is open the mouse pushes the right stick
@@ -356,7 +357,17 @@ static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
                 ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())
             }
         },
-        None => ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned()),
+        // Unset: `bindings.ini` in the package's folder (beside `series-x.cmd`), then in
+        // `bin\`, if there is one; else Darner's defaults.
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let bin = exe.parent()?.to_path_buf();
+                let root = bin.parent().map(std::path::Path::to_path_buf);
+                root.into_iter().chain(Some(bin)).map(|dir| dir.join("bindings.ini")).find(|f| f.is_file())
+            })
+            .and_then(|file| std::fs::read_to_string(&file).ok().map(|text| (file.display().to_string(), text)))
+            .unwrap_or_else(|| ("the defaults".to_owned(), DEFAULT_BINDINGS.to_owned())),
     };
     match parse(&text) {
         Ok(b) => {
