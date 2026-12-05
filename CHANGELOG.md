@@ -3,6 +3,20 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.05-amd-4.1] – 2026-12-05
+
+### Fixed
+- **RX 6000: characters drawn as their hair alone** with amd-4: the live-quad test in pixel programs
+  is on again everywhere (`LARP_QUAD_LIVE=0` keeps the amd-4 behaviour, as a test switch).
+- **Games that stopped right at the start** (exit -2147483645) with amd-4 on some PCs: the hooks
+  amd-4 placed in the game's code for everyone (the world map's mouse, the mouse camera) are placed
+  again only with mouse and keyboard on at the start (`darner_mouse = on`), as before amd-4. Cause
+  not confirmed.
+
+### Changed
+- F10 "Mouse and keyboard (Darner)" switched on in the game turns the camera with the right stick;
+  the 1:1 mouse camera needs `darner_mouse = on` at the start.
+
 ## [2026.12.05-amd-4] – 2026-12-05
 
 Based on gamingwithhomie/larp **v1.1.0**.

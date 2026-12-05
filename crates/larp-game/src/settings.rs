@@ -419,7 +419,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "darner_mouse",
         page: Page::Picture,
         label: "Mouse and keyboard (Darner)",
-        about: "The mouse turns the camera 1:1 and keys come from bindings.ini (Darner's format). Click into the window to capture the mouse; F6 lets it go; [ and ] change the sensitivity. Off: the mouse turns the right stick as before.",
+        about: "Keys come from bindings.ini (Darner's format); click into the window to capture the mouse, F6 lets it go. The mouse turns the camera 1:1 when darner_mouse = on in options.ini (or the launcher) at the start; switched on here only, it turns the right stick.",
         target: Target::DarnerMouse,
         choices: SWITCH,
         when: When::Now,

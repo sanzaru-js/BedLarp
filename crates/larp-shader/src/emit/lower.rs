@@ -2125,7 +2125,8 @@ pub fn quad_live_on() -> bool {
     match std::env::var("LARP_QUAD_LIVE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => !HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed),
+        // (on everywhere again: off on RDNA 2 left characters drawn as their hair alone)
+        _ => true,
     }
 }
 

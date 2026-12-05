@@ -99,8 +99,14 @@ fn var_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("LARP_MAP_MOUSE", "0"));
+/// Off unless asked for (`LARP_MAP_MOUSE=1`, or mouse and keyboard on at the start,
+/// `LARP_MNK=1`): its hooks are placed in the title's code before it runs, and some players' games
+/// stopped at the start with the hooks of 2026.12.05-amd-4 in place (cause not known).
+static ON: LazyLock<bool> = LazyLock::new(|| {
+    crate::modules::gameinput::mouse::mnk_enabled()
+        && !var_is("LARP_MAP_MOUSE", "0")
+        && (var_is("LARP_MAP_MOUSE", "1") || var_is("LARP_MNK", "1"))
+});
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
