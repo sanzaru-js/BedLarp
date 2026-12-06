@@ -119,13 +119,9 @@ fn wanted() -> bool {
 /// generated frame is pacing the queue.
 ///
 /// - larp's own NGX/FSR path: a count was taken at a present
-///   (`generated_each() != 0`);
-/// - Streamline's DLSS-G: it owns the frame generation and a count is asked
-///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
-///   generates at each present without a count of ours.
+///   (`generated_each() != 0`). (larp-amd has no Streamline path.)
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
-        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }
 
 /// Created once on the host device, at the first frame without frame
