@@ -56,6 +56,7 @@ pub mod fsr;
 mod fsrfg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
