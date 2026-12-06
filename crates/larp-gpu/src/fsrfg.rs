@@ -416,12 +416,32 @@ fn views(host: &crate::host::Host) -> Option<&'static Views> {
         .as_ref()
 }
 
+/// Every picture AMD's swap chain shows, real and generated alike (its present callback):
+/// a line every 5 s with how many a second, the one count of the generated pictures there
+/// is under it (the layer presents only the title's own).
+fn count_shown() {
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, n) = held.get_or_insert((now, 0));
+    *n += 1;
+    let seconds = now.duration_since(*start).as_secs_f64();
+    if seconds >= 5.0 {
+        tracing::info!(
+            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated)",
+            f64::from(*n) / seconds
+        );
+        *held = Some((now, 0));
+    }
+}
+
 /// AMD's swap chain calls this for every picture it shows, real or
 /// generated (`FfxApiPresentCallbackFunc`), to put it into the buffer that
 /// is presented: copied, with the interface drawn over it. Without it the
 /// swap chain copies the picture as it is.
 unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
+    count_shown();
     let Some(host) = crate::host::host() else { return ffx::ERROR };
     // SAFETY: the runtime's description, live through the call.
     let p = unsafe { &*params };
