@@ -1887,23 +1887,34 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         // AMD (VendorId 0x1002): the AMD-only translation workarounds (BVH builder
         // atomic UAV fences, `larp_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
-        let is_amd = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x1002);
+        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
-        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
-        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
-        let rdna2 = is_amd && {
+        // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
+        // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
+        // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
+        // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
+        let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
+        let byte_offset_views = {
             let mut options = [0i32; 4];
             device
                 .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
-                .is_err()
-                || options[1] == 0
+                .is_ok()
+                && options[1] != 0
         };
+        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
+            let driver = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+                .map(crate::amdgen::driver_version)
+                .unwrap_or_else(|| "unknown".to_owned());
             tracing::info!(
+                card = %ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default(),
+                generation = generation.map_or("not in the table: by the driver", crate::amdgen::AmdGen::name),
+                driver = %driver,
+                byte_offset_views,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
@@ -1911,8 +1922,15 @@ fn create() -> windows::core::Result<Host> {
                     .iter()
                     .map(|h| format!("{h:016x}"))
                     .collect::<Vec<_>>(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RDNA 2 (no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RX 6000 workarounds (rdna2: an RDNA 2 card by its device id, a card the table does not know by no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
             );
+            if crate::amdgen::driver_too_old(generation, byte_offset_views) {
+                tracing::warn!(
+                    driver = %driver,
+                    generation = generation.map_or("", crate::amdgen::AmdGen::name),
+                    "host device: the AMD driver is older than those larp-amd is tested with (it offers no byte offset views on this card; Adrenalin 26.11 does): update it (AMD Software: Adrenalin Edition). The RX 6000 workarounds stay off on this card"
+                );
+            }
         }
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(

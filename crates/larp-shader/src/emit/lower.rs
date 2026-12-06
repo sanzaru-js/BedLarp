@@ -2090,9 +2090,10 @@ pub fn bvh_fences_enabled() -> bool {
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card
-/// whose driver reports no byte offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that
-/// lost the device did and no RDNA 3 or 4 card does.
+/// Tells the translator whether the host GPU is AMD RDNA 2 under Windows: an RX 6000 card by its
+/// PCI device id, or an AMD card the host's table does not know whose driver reports no byte
+/// offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that lost the device did. An RX 7000
+/// or RX 9000 card is not RDNA 2 even when an old driver offers no byte offset views (larp-amd #80).
 pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
