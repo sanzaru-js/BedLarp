@@ -659,6 +659,10 @@ impl Shader {
         // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
         // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
         // RX 7800 XT while the pipelines were made.
+        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
+        // hold different indices without the mark) have every non-constant index marked.
+        let nonuniform = nonuniform
+            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
         let index = if super::lower::heap_first_lane()
             && self.pixel
             && !nonuniform

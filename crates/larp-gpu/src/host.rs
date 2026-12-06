@@ -1524,6 +1524,10 @@ fn create() -> windows::core::Result<Host> {
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RDNA 2 (no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
             );
         }

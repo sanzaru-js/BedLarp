@@ -2115,6 +2115,108 @@ pub fn heap_first_lane() -> bool {
     }
 }
 
+/// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
+/// in [`super::shader::Shader::heap_handle`], by the 16-hex-digit hash the log names them by.
+///
+/// Why: in these compute programs larp's own lowering gives the lanes of one wave different
+/// indices (a scalar joined behind a per-lane branch: the slot index in some lanes, 0 in the
+/// others) without the mark, so the index may be read from one lane, ours or the driver's. On
+/// RDNA 2 the wave then samples a slot that holds another kind of view: a page fault outside
+/// every resource. 3e28ebd6128bd351 is the first-cutscene and damage-effect crash (issue #13,
+/// where an RX 6650 XT compiled and ran it marked without the fault; the same program in
+/// testers' Radeon GPU Detective captures).
+///
+/// On by default on [`set_host_rdna2`] AMD hosts with that one program. 3e7c51f5a390d0f0
+/// (indirect light, running at the crash in #19) is not in the default: one RX 6800 XT run with
+/// it marked (wizard369op/wizardslop issue #1) is all there is, so testers opt in.
+/// `LARP_HEAP_NONUNIFORM`: unset, empty or `default` the host's default; `on`/`1` the default
+/// list on any host; `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated
+/// by commas, which replace the list (`default` among them adds the default list). A value with
+/// none of these keeps the default. Marking every index of non-pixel programs made amdxc64 crash
+/// on an RX 7800 XT, so it stays a short list.
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+    let host = || {
+        if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+            && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            RDNA2.to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let value = std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default();
+    parse_heap_nonuniform(&value, host(), RDNA2)
+}
+
+/// [`heap_nonuniform_programs`] of the value `value`, with `host` the host's default list and
+/// `forced` the list `on` gives.
+fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => forced.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16 {
+                    if let Ok(h) = u64::from_str_radix(digits, 16) {
+                        programs.push(h);
+                        understood = true;
+                    }
+                }
+            }
+            if understood { programs } else { host }
+        }
+    }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::parse_heap_nonuniform as parse;
+    const A: u64 = 0x3e28_ebd6_128b_d351;
+    const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn default_and_off() {
+        assert_eq!(parse("", vec![A], &[A]), vec![A]);
+        assert_eq!(parse(" Default ", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("", vec![], &[A]), Vec::<u64>::new());
+        for off in ["off", "0", "NONE", "false", "no"] {
+            assert!(parse(off, vec![A], &[A]).is_empty(), "{off}");
+        }
+        for on in ["on", "1", "TRUE", "yes"] {
+            assert_eq!(parse(on, vec![], &[A]), vec![A], "{on}");
+        }
+    }
+
+    #[test]
+    fn lists_and_junk() {
+        assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("0x3E7C51F5A390D0F0", vec![A], &[A]), vec![B]);
+        assert_eq!(parse("default, 3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        // nothing understood: the host's default stays
+        assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("all", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("3e28ebd6", vec![A], &[A]), vec![A]);
+    }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
+}
+
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
 /// where a wave operation in a lane branch is not expected.
 pub(super) fn in_lane_pairs() -> bool {
