@@ -12520,6 +12520,7 @@ const BUFFERS: u32 = 2;
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -13327,6 +13328,7 @@ impl Host {
                     false
                 }
             };
+            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -14179,13 +14181,19 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
-        // Keep height 1px short of full monitor height by default (override with LARP_BORDERLESS_EXACT=1)
-        // so Windows DWM stays in Composed Flip instead of switching to Direct/Independent Flip (MPO),
-        // which causes "No Signal" black screens on 240Hz+ DSC monitors when presenting 4K on a 1440p screen.
-        let exact = std::env::var("LARP_BORDERLESS_EXACT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
-        let borderless_h = if exact { m.bottom - m.top } else { (m.bottom - m.top).saturating_sub(1) };
+        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+        // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
+        // keeping full monitor height for normal native-resolution / G-SYNC setups
+        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
+        let env_on = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        };
+        let exact = env_on("LARP_BORDERLESS_EXACT");
+        let avoid_direct_flip =
+            !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
+        let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
