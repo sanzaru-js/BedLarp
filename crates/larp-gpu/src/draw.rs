@@ -896,9 +896,6 @@ impl State {
 struct Built {
     /// It holds a list.
     made: bool,
-    /// A persistent table's: the list resets since a bind last built it
-    /// ([`reset_persistent`]).
-    idle: u8,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -952,62 +949,6 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
-}
-
-/// List resets after which a persistent table's list that no bind built
-/// since is let go ([`reset_persistent`]): about half a second.
-const IDLE_RESETS: u8 = 16;
-
-/// At a list reset: every persistent table's list stops standing (a bind
-/// builds it anew), and with `free` (`LARP_FREE_IDLE_TABLES`, on by
-/// default) one that no bind built for [`IDLE_RESETS`] resets is let go,
-/// its room freed. A list keeps one for every persistent table it ever
-/// bound otherwise: some 600 lists by some 120 tables, more with every new
-/// area. A bind after that builds it from nothing, as after every reset.
-fn reset_persistent(persistent: &mut [Box<Built>], free: bool) {
-    for b in persistent.iter_mut() {
-        b.made = false;
-        if !free {
-            continue;
-        }
-        if b.idle < IDLE_RESETS {
-            b.idle += 1;
-        } else if b.words.capacity() != 0 {
-            **b = Built::default();
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn a_persistent_list_no_bind_built_for_its_idle_resets_is_let_go() {
-    let built = |b: &mut Built| {
-        b.words.resize(8, 0);
-        (b.made, b.idle) = (true, 0);
-    };
-    let mut lists: Vec<Box<Built>> = vec![Box::default(), Box::default()];
-    lists.iter_mut().for_each(|b| built(b));
-    for _ in 0..IDLE_RESETS {
-        reset_persistent(&mut lists, true);
-        // The second is bound (built) after every reset, the first never.
-        built(&mut lists[1]);
-    }
-    assert!(!lists[0].made && lists[0].idle == IDLE_RESETS && lists[0].words.capacity() != 0, "kept up to its idle resets");
-    reset_persistent(&mut lists, true);
-    assert!(lists[0].words.capacity() == 0 && lists[0].idle == 0, "let go one reset later");
-    assert!(lists[1].words.len() == 8 && lists[1].idle == 1, "the one bound since is kept");
-    // Let go, it stays so (and is not made anew) until a bind builds it.
-    for _ in 0..3 * u32::from(IDLE_RESETS) {
-        reset_persistent(&mut lists[..1], true);
-    }
-    assert!(lists[0].words.capacity() == 0 && lists[0].idle == IDLE_RESETS);
-    // Off (LARP_FREE_IDLE_TABLES=0): nothing is let go, as before.
-    let mut kept: Vec<Box<Built>> = vec![Box::default()];
-    built(&mut kept[0]);
-    for _ in 0..3 * u32::from(IDLE_RESETS) {
-        reset_persistent(&mut kept, false);
-    }
-    assert!(!kept[0].made && kept[0].words.len() == 8 && kept[0].idle == 0);
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2173,7 +2114,7 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with their vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        reset_persistent(persistent, crate::perf_flags::free_idle_tables());
+        persistent.iter_mut().for_each(|b| b.made = false);
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -5387,7 +5328,6 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
-            built.idle = 0;
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
