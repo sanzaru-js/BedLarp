@@ -1448,6 +1448,106 @@ mod tests {
     }
 
     #[test]
+    fn range_set_concurrent_publish_and_overflow_stress() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        const ROUNDS: usize = 32;
+        const WRITERS: usize = 2;
+        const READERS: usize = 4;
+        // Exceeds HEAP_INLINE (8) so every round crosses the inline-to-overflow boundary.
+        const TOTAL: usize = HEAP_INLINE * 3;
+        const STRIDE: usize = 0x10_0000;
+        const LEN: usize = 0x1000;
+
+        for _ in 0..ROUNDS {
+            let set: RangeSet<HEAP_INLINE> = RangeSet::new();
+            let published: [AtomicBool; TOTAL] = [const { AtomicBool::new(false) }; TOTAL];
+            let done = AtomicBool::new(false);
+            let writers_done = AtomicUsize::new(0);
+            let start = Barrier::new(WRITERS + READERS);
+
+            let (set_ref, published_ref, done_ref, writers_done_ref, start_ref) =
+                (&set, &published, &done, &writers_done, &start);
+
+            std::thread::scope(|s| {
+                for r in 0..READERS {
+                    s.spawn(move || {
+                        let mut seen = [false; TOTAL];
+                        start_ref.wait();
+                        let mut iter = 0usize;
+                        loop {
+                            let finished = done_ref.load(Acquire);
+                            // Low address below all ranges catches torn `(0, end)` slot visibility.
+                            assert!(!set_ref.contains(0x1000, 0x100));
+                            assert!(!set_ref.meets(0x1000, 0x100));
+
+                            for k in 0..TOTAL {
+                                let base = (k + 1) * STRIDE;
+                                let gap = base + LEN + 0x1000;
+                                assert!(!set_ref.contains(gap, 0x100));
+                                assert!(!set_ref.meets(gap, 0x100));
+
+                                let was_published = published_ref[k].load(Acquire);
+                                let has = set_ref.contains(base, LEN);
+                                let touches = set_ref.meets(base + LEN / 2, LEN);
+                                if was_published {
+                                    assert!(has, "published range {k} missing from contains");
+                                    assert!(touches, "published range {k} missing from meets");
+                                }
+                                if seen[k] {
+                                    assert!(has, "previously visible range {k} disappeared");
+                                }
+                                if has {
+                                    seen[k] = true;
+                                    // Exact boundaries must never be torn.
+                                    assert!(set_ref.contains(base, 0));
+                                    assert!(set_ref.contains(base + LEN - 1, 0));
+                                    assert!(!set_ref.contains(base + LEN, 0));
+                                    assert!(!set_ref.meets(base - 0x100, 0x100));
+                                }
+                            }
+
+                            iter += 1;
+                            if finished && iter > 2 {
+                                break;
+                            }
+                            if (iter + r).is_multiple_of(8) {
+                                std::thread::yield_now();
+                            }
+                        }
+                        assert!(seen.iter().all(|&ok| ok));
+                    });
+                }
+
+                for w in 0..WRITERS {
+                    s.spawn(move || {
+                        start_ref.wait();
+                        for k in (w..TOTAL).step_by(WRITERS) {
+                            let base = (k + 1) * STRIDE;
+                            assert!(set_ref.add(base, LEN));
+                            // Duplicate/sub-range insert under contention must be a no-op.
+                            assert!(!set_ref.add(base + 0x100, 0x200));
+                            published_ref[k].store(true, Release);
+                        }
+                        if writers_done_ref.fetch_add(1, Release) + 1 == WRITERS {
+                            done_ref.store(true, Release);
+                        }
+                    });
+                }
+            });
+
+            assert_eq!(set.count.load(Acquire), TOTAL);
+            for k in 0..TOTAL {
+                let base = (k + 1) * STRIDE;
+                assert!(set.contains(base, LEN));
+                assert!(set.meets(base + LEN - 1, 0x100));
+                assert!(!set.contains(base + LEN, 1));
+            }
+        }
+    }
+
+    #[test]
     fn untake_clears_any_taken_when_last_buffer_released() {
         let base = 0x5555_0000_0000usize;
         assert!(take(base, 0x1000));
