@@ -2102,7 +2102,7 @@ pub fn set_host_rdna2(on: bool) {
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on every AMD host, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
 ///
 /// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
 /// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
@@ -2116,10 +2116,10 @@ pub fn heap_first_lane() -> bool {
     match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        }
+        // On every AMD host (it was RX 6000 only): the same fault came on RDNA 3 in a fight with
+        // the police (mesh 06a8af4c912176a2, pixel d36148c34da53e8c; RX 7900 XTX and RX 7800 XT,
+        // larp-amd issue 247), gone with it on, as upstream has it on every AMD card.
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
