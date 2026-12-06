@@ -369,7 +369,8 @@ mod sampler {
     /// The settings' upscaler modes (`larp_game`'s `upscaler_mode`): the
     /// part of the output's side the title renders, and the key of each's
     /// name.
-    const MODES: [(f64, &str); 4] = [
+    const MODES: [(f64, &str); 5] = [
+        (1.0, "menu.choice.native"),
         (2.0 / 3.0, "menu.choice.quality"),
         (0.58, "menu.choice.balanced"),
         (0.5, "menu.choice.performance"),
