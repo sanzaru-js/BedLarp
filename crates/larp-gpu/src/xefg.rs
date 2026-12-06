@@ -134,6 +134,7 @@ struct Api {
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
+    xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
 }
 
@@ -209,6 +210,7 @@ fn load() -> Result<Api, String> {
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
+        xell_sleep: f!(xell, c"xellSleep"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
     })
 }
@@ -247,6 +249,74 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
+    /// The frame id last given to `xellSleep`.
+    slept: Option<u32>,
+    meter: Meter,
+}
+
+/// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
+/// shown, XeLL's waits, and the frames generation paused for (no inputs, or switched off and on again).
+struct Meter {
+    start: std::time::Instant,
+    last: Option<std::time::Instant>,
+    presents: u32,
+    shown: u64,
+    longest_ms: f32,
+    over_50: u32,
+    over_100: u32,
+    untagged: u32,
+    pauses: u32,
+    sleep_ms: f64,
+    sleep_longest_ms: f32,
+}
+
+impl Meter {
+    fn new() -> Meter {
+        Meter {
+            start: std::time::Instant::now(),
+            last: None,
+            presents: 0,
+            shown: 0,
+            longest_ms: 0.0,
+            over_50: 0,
+            over_100: 0,
+            untagged: 0,
+            pauses: 0,
+            sleep_ms: 0.0,
+            sleep_longest_ms: 0.0,
+        }
+    }
+
+    fn presented(&mut self, shown: u32) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last {
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            self.longest_ms = self.longest_ms.max(ms);
+            self.over_50 += u32::from(ms > 50.0);
+            self.over_100 += u32::from(ms > 100.0);
+        }
+        self.last = Some(now);
+        self.presents += 1;
+        self.shown += u64::from(shown.max(1));
+        let secs = now.duration_since(self.start).as_secs_f64();
+        if secs >= 5.0 {
+            tracing::info!(
+                "XeSS frame generation: {:.1} presents a second, {:.1} pictures shown; between presents longest {:.1} ms, {} over 50 ms, {} over 100 ms; {} without inputs, {} paused; XeLL waited {:.1} ms a present, longest {:.1}",
+                f64::from(self.presents) / secs,
+                self.shown as f64 / secs,
+                self.longest_ms,
+                self.over_50,
+                self.over_100,
+                self.untagged,
+                self.pauses,
+                self.sleep_ms / f64::from(self.presents.max(1)),
+                self.sleep_longest_ms,
+            );
+            let last = self.last;
+            *self = Meter::new();
+            self.last = last;
+        }
+    }
 }
 
 // SAFETY: used under the presenter's lock, one thread at a time.
@@ -278,8 +348,10 @@ pub(crate) fn swap_chain(
         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
-    // SAFETY: a made XeLL context; latency reduction off (no sleep calls are made), markers only.
-    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 0 }) };
+    // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
+    // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
+    // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
+    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
@@ -327,7 +399,7 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false });
+    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
@@ -351,6 +423,7 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     let id = r.id;
+    sleep(api, r);
     // SAFETY: a live XeLL context; markers of the frame's id.
     unsafe {
         for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
@@ -359,6 +432,7 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     }
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
+        r.meter.untagged += 1;
         set_enabled(api, r, false);
         return;
     };
@@ -419,12 +493,26 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     set_enabled(api, r, true);
 }
 
+/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
+fn sleep(api: &Api, r: &mut Running) {
+    if r.slept != Some(r.id) {
+        let started = std::time::Instant::now();
+        // SAFETY: a live XeLL context.
+        unsafe { (api.xell_sleep)(r.xell, r.id) };
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        r.meter.sleep_ms += f64::from(ms);
+        r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        r.slept = Some(r.id);
+    }
+}
+
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
         unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
         r.enabled = on;
         if !on {
+            r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
         }
     }
@@ -433,7 +521,9 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 /// Right before the present call: the frame's id handed to the swap chain.
 pub(crate) fn before_present() {
     let running = held();
-    let (Some(r), Some(api)) = (running.as_ref(), api()) else { return };
+    // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
+    let Some(r) = running.as_ref() else { return };
+    let Some(api) = api() else { return };
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
@@ -445,7 +535,8 @@ pub(crate) fn before_present() {
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
     let mut running = held();
-    let (Some(r), Some(api)) = (running.as_mut(), api()) else { return };
+    let Some(r) = running.as_mut() else { return };
+    let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
     unsafe {
@@ -453,6 +544,9 @@ pub(crate) fn after_present() {
         (api.last_status)(r.fg, &mut status);
     }
     r.id = r.id.wrapping_add(1);
+    r.meter.presented(status.frames_presented);
+    // The next frame starts here on the presenting thread: XeLL's wait for it.
+    sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         set_enabled(api, r, false);
