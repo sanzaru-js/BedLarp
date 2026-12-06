@@ -930,6 +930,38 @@ fn words_for(view: View) -> [u32; 2] {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
+/// Every build's memory line (`crate::shadow::memory_line`), once a minute:
+/// the placed views' shapes numbered and how many there can be, the views
+/// table's entries, the entries it has room for, those free for reuse, the
+/// entries of views without a resource kept under [`ownerless_cap`], that
+/// cap, and the bytes of an entry. Only lengths, read under [`VIEWS`]' lock
+/// (no walk over the entries, unlike [`views_kept`]): a placed view that gets
+/// no shape (the shapes full) is an entry of the table, which then doubles
+/// its room (`memory allocation of 4563402752 bytes failed` is 2^25 entries
+/// of 136 bytes).
+pub(crate) fn views_counts() -> [u64; 8] {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    [
+        views.shapes as u64,
+        SHAPES as u64,
+        views.list.len() as u64,
+        views.list.capacity() as u64,
+        views.free.len() as u64,
+        views.ownerless.len() as u64,
+        ownerless_cap() as u64,
+        size_of::<(View, u32)>() as u64,
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn the_views_counts_are_lengths_within_their_room() {
+    let [shapes, most, entries, room, free, ownerless, _cap, bytes] = views_counts();
+    assert!(shapes <= most && entries <= room && free <= entries && ownerless <= entries);
+    assert_eq!(most, 1 << 22);
+    assert_eq!(bytes, 136, "an entry of the views table (4563402752 = 2^25 entries)");
+}
+
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
