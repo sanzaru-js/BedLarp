@@ -3,6 +3,34 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
+
+Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
+
+### Fixed
+- RX 6000: the AMD crash fix (`heap_first_lane`) only in pixel shaders; in compute shaders the first
+  thread's texture index went to every thread (crashes with damage effects and in cutscenes, #13;
+  probably the green water and lights) (5d7f95f).
+- RX 6000: compute 3e28ebd6128bd351 (first-cutscene crash) has its heap indices marked non-uniform,
+  on by default on RX 6000; `LARP_HEAP_NONUNIFORM` / `heap_nonuniform` to change the list (39da78c).
+- A second descriptor heap keeps its table until the GPU has run the list (22dd01b, from
+  gamingwithhomie/larp a3eef66).
+- Unfilled indirect draw and mesh records run empty; direct mesh dispatches are capped (e670613,
+  from gamingwithhomie/larp 037e2b7).
+- Boat mission: no hang after the binoculars scene (a128ae1, from gamingwithhomie/larp PR #103).
+- Pipeline wait no longer drops one-time colour-table and skin draws (fea84bb, from
+  gamingwithhomie/larp c048b3a, #335).
+- The device-removed data is logged before a crash stops the game (464871e).
+
+### Added
+- First-person view: F7 or the F10 menu (1337ebc, from gamingwithhomie/larp PR #86).
+- F10 menu: mouse and keyboard (Darner) on and off (464871e).
+- Frame generation without the HUD in the generated frames (d2a20de, from gamingwithhomie/larp
+  PR #84); off by default in the package (`fg_hudless`) after a crash report (#56).
+- `LARP_DSP_GAIN` and `LARP_DSP_CONVOLVE=0` against crackling sound (e49298a).
+- Package: launcher options Pipeline wait, CPU cores, Shader compile threads; `options.ini` keys
+  `pipeline_wait`, `cpu_cores`, `compile_threads`, `heap_nonuniform`, `fg_hudless`, `leave_out`.
+
 ## [2026.12.05-amd-4.2] – 2026-12-05
 
 Back to the base that worked: **2026.12.05-amd-3 with the RX 6000 fix of test build 3**. amd-4 and
