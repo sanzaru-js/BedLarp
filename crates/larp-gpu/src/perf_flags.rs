@@ -39,6 +39,16 @@ pub(crate) fn opt_list_reuse() -> bool {
 }
 
 #[inline]
+pub(crate) fn free_idle_tables() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_FREE_IDLE_TABLES",
+        "a list lets go the persistent tables' lists it did not build for 16 resets",
+    )
+}
+
+#[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
