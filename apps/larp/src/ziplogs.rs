@@ -36,11 +36,18 @@ fn crc32(data: &[u8]) -> u32 {
 /// The text of a log or settings file whatever its encoding: UTF-16 by its
 /// byte order mark (LE or BE), UTF-8 without its mark, and anything else as
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
-/// the zip for its encoding.
+/// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
+/// in U+FFFD for it.
 fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
-        let words: Vec<u16> = rest.chunks_exact(2).map(|c| word([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&words)
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        let mut text: String = char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !rest.len().is_multiple_of(2) {
+            text.push('\u{FFFD}');
+        }
+        text
     };
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
@@ -237,6 +244,12 @@ mod encoding_tests {
             .chain("é ok".encode_utf16().flat_map(u16::to_be_bytes))
             .collect();
         assert_eq!(decode_text(&be), "é ok", "UTF-16 BE");
+        // Cut off after an odd byte, and a lone surrogate: each a U+FFFD.
+        assert_eq!(
+            decode_text(&[0xFF, 0xFE, b'o', 0, b'k', 0, b'!']),
+            "ok\u{FFFD}"
+        );
+        assert_eq!(decode_text(&[0xFF, 0xFE, 0x00, 0xD8, b'a', 0]), "\u{FFFD}a");
         assert_eq!(
             decode_text(b"\xEF\xBB\xBFkey = 1"),
             "key = 1",
