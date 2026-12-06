@@ -656,6 +656,12 @@ mod sampler {
             // version (FSR's as AMD's runtime named it for the context it
             // made) and the frames shown for each of the title's.
             let (fg, fg_tone) = match crate::dlssfg::running() {
+                // Intel's XeSS frame generation (`crate::xefg`): its version and the frames shown to each of the title's.
+                _ if crate::xefg::status().is_some() => {
+                    let (v, shown) = crate::xefg::status().unwrap_or_default();
+                    (format!("XeSS {v} {shown}x"), Tone::Rgb(GENERATED))
+                }
+                _ if crate::xefg::presents() => ("XeSS (waiting)".to_owned(), Tone::Dim),
                 Some(crate::dlssfg::Generator::Dlss) if each > 0 => (format!("DLSS {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
                     (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
