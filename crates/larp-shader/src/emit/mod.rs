@@ -464,6 +464,40 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
 const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
 
+/// Pixel programs an earlier run on this PC removed the device at (the program of the
+/// command a list stopped at, from device-removed data: `larp_gpu`'s learned list in the
+/// shader cache), set once before the first translation ([`set_learned_no_live_quads`]).
+/// Taken like [`DEFAULT_NO_LIVE_QUADS`] when `LARP_NO_LIVE_QUADS` is not set, on AMD.
+static LEARNED_NO_LIVE_QUADS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+
+/// Sets the pixel programs [`LEARNED_NO_LIVE_QUADS`] names; the first call holds.
+pub fn set_learned_no_live_quads(mut programs: Vec<u64>) {
+    programs.sort_unstable();
+    programs.dedup();
+    let _ = LEARNED_NO_LIVE_QUADS.set(programs);
+}
+
+fn learned(hash: u64) -> bool {
+    LEARNED_NO_LIVE_QUADS.get().is_some_and(|l| l.binary_search(&hash).is_ok())
+}
+
+/// Whether the container's program is taken by the learned list ([`LEARNED_NO_LIVE_QUADS`])
+/// and by nothing else: for the translation cache, which keys this per program so that a
+/// program learned later costs only its own translation and pipelines.
+/// Whether the host device is an AMD card (`set_host_amd`, when it is made).
+pub fn host_is_amd_now() -> bool {
+    lower::host_is_amd()
+}
+
+pub fn learned_takes(container: &[u8]) -> bool {
+    *no_live_quads() == NoLiveQuads::ByHost
+        && lower::host_is_amd()
+        && Container::parse(container).is_ok_and(|c| {
+            let h = by_hash::hash(&c);
+            learned(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     /// Not set, or not readable: the programs of [`DEFAULT_NO_LIVE_QUADS`] on an AMD host,
@@ -558,7 +592,10 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(lower::host_is_amd(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    let h = by_hash::hash(c);
+    let takes = no_live_quads().takes(lower::host_is_amd(), h)
+        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
+    if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {

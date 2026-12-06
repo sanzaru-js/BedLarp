@@ -1731,6 +1731,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 text.push_str(&host.removal_data(&[]));
             }
             log_removal_context();
+            let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::shader_cache::learn_from_removal(&stopped);
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -14181,9 +14183,22 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
             .map_or("no marker", |(_, s)| s.as_str());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+        // The pixel program of the command the list stopped at, for the learned list
+        // (`shader_cache::learn_from_removal`).
+        if i == done
+            && let Some(at) = marker.find("pixel ")
+            && let Some(hex) = marker.get(at + 6..at + 22)
+            && let Ok(h) = u64::from_str_radix(hex, 16)
+        {
+            STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+        }
     }
     text
 }
+
+/// The pixel programs of the commands lists stopped at, gathered by [`in_flight`] while a
+/// device removal is reported.
+static STOPPED_PIXEL_PROGRAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn transition(
     resource: &ID3D12Resource,

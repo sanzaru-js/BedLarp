@@ -27,7 +27,26 @@ static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
+/// Where the pixel programs device removals were seen at are kept, beside the translations
+/// (`larp_shader::emit::set_learned_no_live_quads`): one 16-digit hash a line.
+const LEARNED_FILE: &str = "no-live-quads-learned.txt";
+static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
+
 pub fn use_shader_cache(dir: PathBuf) {
+    let learned_path = dir.join(LEARNED_FILE);
+    let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
+        .collect();
+    if !learned.is_empty() {
+        tracing::info!(
+            programs = %learned.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
+            "shader translation: pixel programs an earlier run removed the device at leave at the kill (AMD, {LEARNED_FILE})"
+        );
+    }
+    larp_shader::emit::set_learned_no_live_quads(learned);
+    let _ = LEARNED_PATH.set(learned_path);
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -111,6 +130,40 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// Adds the pixel programs of the commands lists stopped at in a device removal
+/// (`host::in_flight`) to the learned list, for the next start; says which are new. Only
+/// on AMD, where the safer form is what helps (0x887A0006 on entering the world).
+pub(crate) fn learn_from_removal(programs: &[u64]) {
+    if programs.is_empty() || !larp_shader::emit::host_is_amd_now() {
+        return;
+    }
+    let Some(path) = LEARNED_PATH.get() else { return };
+    let known: Vec<u64> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+        .collect();
+    let new: Vec<u64> = programs.iter().copied().filter(|h| !known.contains(h)).collect();
+    if new.is_empty() {
+        return;
+    }
+    let text: String = new.iter().map(|h| format!("{h:016x}
+")).collect();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    match written {
+        Ok(()) => tracing::error!(
+            programs = %names,
+            "device removal: the pixel programs of the stopped commands are noted; the next start translates them in the safer form ({LEARNED_FILE})"
+        ),
+        Err(e) => tracing::warn!(programs = %names, "device removal: the pixel programs could not be noted: {e}"),
+    }
+}
+
 /// `source` with every CRLF made LF, borrowed when it has none: the cache key must not
 /// depend on how the checkout stored line ends.
 fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
@@ -184,7 +237,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+const KEYED: usize = 32 + 1 + 1 + 32 + 1;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -202,7 +255,10 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    // And whether a device removal on this PC put the program on the learned list: keyed per
+    // program, so a program learned later costs its own translation, not every one's.
+    let learned = larp_shader::emit::learned_takes(container);
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
