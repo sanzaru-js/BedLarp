@@ -734,9 +734,9 @@ mod sampler {
             assert_eq!(mode_key(2224, 3840), Some("menu.choice.balanced"));
             assert_eq!(mode_key(736, 1280), Some("menu.choice.balanced"));
             assert_eq!(mode_key(432, 1280), Some("menu.choice.ultra_performance"));
-            // 0.6 and the full size are none of the settings' modes.
+            // 0.6 is none of the settings' modes; the full size is native.
             assert_eq!(mode_key(1152, 1920), None);
-            assert_eq!(mode_key(1920, 1920), None);
+            assert_eq!(mode_key(1920, 1920), Some("menu.choice.native"));
         }
 
         #[test]
