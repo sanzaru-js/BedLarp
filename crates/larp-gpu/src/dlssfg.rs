@@ -990,13 +990,27 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                // Under AMD's swap chain the planes over the picture (the
+                // interface) are drawn by its present callback over every
+                // picture it shows (`crate::fsrfg::set_interface`), so they
+                // go through no generation: here only the picture.
+                let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
+                if amd_ui {
+                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
+                        planes: pictures.over.clone(),
+                        size,
+                        format,
+                    }));
+                }
+                if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !amd_ui {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        }
                     }
                 }
                 if crate::overlay::shown() {
@@ -1020,6 +1034,7 @@ impl Presenting {
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
+        shown_pacing();
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1633,6 +1648,13 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // Under AMD's swap chain (`crate::fsrfg::proxy`) FSR's frame is
+    // generated and shown by it, paced by its own thread: the title's own
+    // picture is presented now and nothing waits for the pacer.
+    if generator == Generator::Fsr && crate::fsrfg::proxy() {
+        p.show(host, Shown::Kept);
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1656,6 +1678,64 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// The times between the pictures frame generation puts on the screen
+/// (generated and the title's own, each where its Present returned), logged
+/// every 5 s while it runs: how evenly they reach the screen, which the
+/// title's own present times do not say. With them, of the title's frames
+/// its own picture shown late (the next one was there) and the generated
+/// pictures let go.
+fn shown_pacing() {
+    struct Shown {
+        last: Option<Instant>,
+        logged: Instant,
+        intervals: Vec<u32>,
+    }
+    static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+    static LATE_LOGGED: AtomicU64 = AtomicU64::new(0);
+    static DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
+    let now = Instant::now();
+    let mut held = held(&SHOWN);
+    let s = held.get_or_insert_with(|| Shown { last: None, logged: now, intervals: Vec::new() });
+    if let Some(last) = s.last.replace(now) {
+        let us = now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
+        // A pause (a menu, a loading screen): not a step between pictures.
+        if us < 250_000 {
+            s.intervals.push(us);
+        }
+    }
+    if now.duration_since(s.logged) < Duration::from_secs(5) {
+        return;
+    }
+    let seconds = now.duration_since(s.logged).as_secs_f64();
+    s.logged = now;
+    let mut times = std::mem::take(&mut s.intervals);
+    drop(held);
+    if times.len() < 2 {
+        return;
+    }
+    times.sort_unstable();
+    let at = |share: f64| f64::from(times[((times.len() - 1) as f64 * share).round() as usize]) / 1e3;
+    let under = |ms: u32| times.iter().filter(|&&t| t < ms * 1000).count();
+    let over = |ms: u32| times.iter().filter(|&&t| t > ms * 1000).count();
+    let late = LATE.load(Relaxed);
+    let dropped = DROPPED.load(Relaxed);
+    tracing::info!(
+        "frame generation: pictures shown {:.1} a second; between them shortest {:.1} ms, median {:.1}, 95th \
+         percentile {:.1}, longest {:.1}; {} of {} under 8 ms, {} over 25 ms; {} of the title's own shown late, {} \
+         generated let go",
+        times.len() as f64 / seconds,
+        at(0.0),
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        under(8),
+        times.len(),
+        over(25),
+        late.wrapping_sub(LATE_LOGGED.swap(late, Relaxed)),
+        dropped.wrapping_sub(DROPPED_LOGGED.swap(dropped, Relaxed)),
+    );
 }
 
 /// The thread that shows the pictures that wait, each at its time.
