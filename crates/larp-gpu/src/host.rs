@@ -13539,10 +13539,16 @@ impl Host {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
-            // AMD's frame generation swap chain over ours, when asked for
-            // (`crate::fsrfg::wrap`): FSR frame generation then shows and
-            // paces its frames itself.
-            let swap_chain = crate::fsrfg::wrap(&swap_chain, &self.queues[crate::queues::GRAPHICS]).unwrap_or(swap_chain);
+            // AMD's frame generation swap chain in place of ours, when asked for
+            // (`crate::fsrfg::wrap`): FSR frame generation then shows and paces its
+            // frames itself. Where AMD's runtime took ours and failed, ours is made again.
+            let swap_chain = match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
+                Ok(amd) => amd,
+                Err(Some(ours)) => ours,
+                Err(None) => factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

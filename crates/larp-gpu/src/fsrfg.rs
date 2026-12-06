@@ -255,28 +255,27 @@ pub(crate) fn proxy() -> bool {
     SWAP_CONTEXT.load(Relaxed) != 0
 }
 
-/// Wraps `swap_chain`, presenting on `queue`, in AMD's frame generation swap
-/// chain when it was asked for and the runtime has one; the swap chain to
-/// present to from then on. `None`: the layer's own stays.
+/// Hands `swap_chain`, presenting on `queue`, to AMD's frame generation swap chain when it
+/// was asked for and the runtime has one. AMD's runtime does not wrap: it releases the swap
+/// chain it is given and makes a new one for the same window (FidelityFX SDK,
+/// `ffxReplaceSwapchainForFrameinterpolationDX12`), which Windows allows only once no other
+/// swap chain of the window lives. So the layer keeps no reference of its own: `Ok` is AMD's
+/// swap chain; `Err(Some(_))` gives the layer's back untouched (not asked for, no runtime);
+/// `Err(None)`: the runtime took it and failed, and the caller makes its own again.
 pub(crate) fn wrap(
-    swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+    swap_chain: windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
     queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
-) -> Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3> {
+) -> Result<windows::Win32::Graphics::Dxgi::IDXGISwapChain3, Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>> {
     use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, IDXGISwapChain4};
     if !proxy_asked() || proxy() {
-        return None;
+        return Err(Some(swap_chain));
     }
     let Some(api) = ffx::api() else {
         tracing::warn!("FSR frame generation: AMD's swap chain was asked for, but there is no FidelityFX runtime");
-        return None;
+        return Err(Some(swap_chain));
     };
-    let four: IDXGISwapChain4 = swap_chain.cast().ok()?;
-    // One reference of ours goes in; on success the runtime gives back its
-    // swap chain in its place, with one reference of ours.
-    let mut raw = four.into_raw();
-    // The swap chains the runtime offers, newest first as it lists them:
-    // the one named by `LARP_FSR_SWAPCHAIN_VERSION` (a part of its name),
-    // else the newest of FSR 4's, else the runtime's own pick.
+    let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else { return Err(Some(swap_chain)) };
+    drop(swap_chain);
     let offered = ffx::versions(ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let pick = match &wanted {
@@ -288,6 +287,9 @@ pub(crate) fn wrap(
         picked = pick.map_or("the runtime's", |(_, name)| name.as_str()),
         "FSR frame generation: AMD's swap chain versions"
     );
+    // The layer's only reference goes in; the runtime releases it, and on success leaves
+    // its own swap chain there with one reference for us.
+    let mut raw = four.into_raw();
     let mut version = SwapChainVersion {
         header: Header::new(ffx::CREATE_FGSWAPCHAIN_VERSION_DX12),
         version: SWAP_CHAIN_VERSION,
@@ -303,19 +305,19 @@ pub(crate) fn wrap(
         queue: queue.as_raw(),
     };
     let mut handle: ffx::Context = std::ptr::null_mut();
-    // SAFETY: descriptions that live until the call returns; a live swap
-    // chain and queue.
+    // SAFETY: descriptions that live until the call returns; a live swap chain and queue.
     let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    if result != OK || handle.is_null() || raw.is_null() {
+        // What `raw` holds now is not ours: the runtime released the layer's swap chain.
+        tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be made; the layer makes its own again");
+        return Err(None);
+    }
     // SAFETY: the one reference of ours, to the swap chain the call left there.
     let back = unsafe { IDXGISwapChain4::from_raw(raw) };
-    if result != OK || handle.is_null() {
-        tracing::warn!(result, "FSR frame generation: AMD's swap chain could not be made; the layer's own stays");
-        return None;
-    }
     SWAP_CONTEXT.store(handle as usize, Relaxed);
     let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
     tracing::info!(provider, "FSR frame generation: AMD's swap chain presents and paces the frames");
-    back.cast::<IDXGISwapChain3>().ok()
+    back.cast::<IDXGISwapChain3>().map_err(|_| None)
 }
 
 /// AMD's swap chain calls this from its own thread to record a frame's
