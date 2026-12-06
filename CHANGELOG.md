@@ -3,52 +3,55 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2026.12.05-amd-4.1] – 2026-12-05
+## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
+
+Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
 
 ### Fixed
-- **RX 6000: characters drawn as their hair alone** with amd-4: the live-quad test in pixel programs
-  is on again everywhere (`LARP_QUAD_LIVE=0` keeps the amd-4 behaviour, as a test switch).
-- **Games that stopped right at the start** (exit -2147483645) with amd-4 on some PCs: the hooks
-  amd-4 placed in the game's code for everyone (the world map's mouse, the mouse camera) are placed
-  again only with mouse and keyboard on at the start (`darner_mouse = on`), as before amd-4. Cause
-  not confirmed.
+- RX 6000: the AMD crash fix (`heap_first_lane`) only in pixel shaders; in compute shaders the first
+  thread's texture index went to every thread (crashes with damage effects and in cutscenes, #13;
+  probably the green water and lights) (5d7f95f).
+- RX 6000: compute 3e28ebd6128bd351 (first-cutscene crash) has its heap indices marked non-uniform,
+  on by default on RX 6000; `LARP_HEAP_NONUNIFORM` / `heap_nonuniform` to change the list (39da78c).
+- A second descriptor heap keeps its table until the GPU has run the list (22dd01b, from
+  gamingwithhomie/larp a3eef66).
+- Unfilled indirect draw and mesh records run empty; direct mesh dispatches are capped (e670613,
+  from gamingwithhomie/larp 037e2b7).
+- Boat mission: no hang after the binoculars scene (a128ae1, from gamingwithhomie/larp PR #103).
+- Pipeline wait no longer drops one-time colour-table and skin draws (fea84bb, from
+  gamingwithhomie/larp c048b3a, #335).
+- The device-removed data is logged before a crash stops the game (464871e).
 
-### Changed
-- F10 "Mouse and keyboard (Darner)" switched on in the game turns the camera with the right stick;
-  the 1:1 mouse camera needs `darner_mouse = on` at the start.
+### Added
+- First-person view: F7 or the F10 menu (1337ebc, from gamingwithhomie/larp PR #86).
+- F10 menu: mouse and keyboard (Darner) on and off (464871e).
+- Frame generation without the HUD in the generated frames (d2a20de, from gamingwithhomie/larp
+  PR #84); off by default in the package (`fg_hudless`) after a crash report (#56).
+- `LARP_DSP_GAIN` and `LARP_DSP_CONVOLVE=0` against crackling sound (e49298a).
+- Package: launcher options Pipeline wait, CPU cores, Shader compile threads; `options.ini` keys
+  `pipeline_wait`, `cpu_cores`, `compile_threads`, `heap_nonuniform`, `fg_hudless`, `leave_out`.
 
-## [2026.12.05-amd-4] – 2026-12-05
+## [2026.12.05-amd-4.2] – 2026-12-05
 
-Based on gamingwithhomie/larp **v1.1.0**.
+Back to the base that worked: **2026.12.05-amd-3 with the RX 6000 fix of test build 3**. amd-4 and
+amd-4.1 (upstream v1.1.0 merged) left characters drawn as their hair alone for some players and are
+withdrawn; their changes come back one at a time once that is found. Built on gamingwithhomie/larp
+v1.0.10.
 
 ### Fixed
 - **AMD Radeon RX 6000 (RDNA 2) crash** ("device removed", exit -2005270523) a few seconds after
-  entering the world. AMD's Windows driver for RDNA 2 makes a wrong address from a descriptor heap
-  handle whose index is loaded per lane inside a pixel program's divergent code; such indices are
-  now read as one value for the wave first (`heap_first_lane`, `LARP_HEAP_FIRST_LANE`). Found and
-  measured on an RX 6750 XT by a tester. On by default on **every AMD card**: some RX 7000/9000 crashes
-  while playing (a few mesh programs, the gun shop) look the same. Off elsewhere.
-- **RX 6000 (RDNA 2), the second fault** some seconds into the world (seen on an RX 6800 XT with the
-  first fix): pixel programs no longer make their live-quad test on RX 6000 (`LARP_QUAD_LIVE`, off by
-  default there, unchanged elsewhere). Not yet confirmed on RDNA 2.
-- **Crash logs after a lost device**: a texture stop no longer ends the process before the
-  device-removed data (`gpu_debug = on`) is written to `logs\play.log`. Found by a tester.
+  entering the world: descriptor heap indices are read as one value for the wave before their handle
+  is made (`heap_first_lane`, `LARP_HEAP_FIRST_LANE`). On by default on RX 6000 (AMD cards without
+  byte offset views); `on` in `options.ini` (or the launcher) also on other AMD cards, which helped an
+  RX 9000 that crashed at the gun shop. Found and measured on an RX 6750 XT by a tester.
 
 ### Added
-- **Launcher** (`launcher.cmd`): a window to choose the console (Series X or S), frame rate, the AMD
-  crash fix, mouse and keyboard, shader wave width, FSR frame generation version, sound options and
-  GPU crash data, then start the game. Everything is kept in `options.ini`.
-- **F10 menu: "Mouse and keyboard (Darner)"** on and off while the game runs. `darner_mouse = off` in
-  `options.ini` now means "switch in the menu"; `on` keeps it always on.
-- **`audio_gain` and `audio_reverb`** in `options.ini` (and the launcher), against crackling sound: the
-  reverb and the speakers in the world (TVs, phone calls) quieter, or off. Ideas from the Gimzzy build.
-
-### Changed
-- Upstream **v1.1.0** merged: boat mission fix (the view finish job that spun after the binoculars
-  scene), the interface kept out of frame generation (no HUD ghosting), MVFG frame generation,
-  first-person view (F7), mouse on the world map, key prompts for mouse and keyboard, and more.
-  Upstream's direct mouse camera stays off here; the Darner mouse and keyboard takes the mouse.
-- `mesh_counts` (test build 2) is no longer in `options.ini`: it did not fix the crash.
+- **Launcher** (`launcher.cmd`): a window to pick the console, frame rate, the AMD crash fix, mouse and
+  keyboard, shader wave width, FSR frame generation version and GPU crash data, then start the game;
+  it can also zip the logs for a bug report. Everything is kept in `options.ini`.
+- `logs\system.log` at each start: graphics card and driver, CPU, RAM, Windows (no user names).
+- `mesh_counts = exact` (`LARP_MESH_COUNTS`), a test switch ported from Darner; off, it did not fix
+  the RX 6000 crash.
 
 ## [2026.12.05-amd-3] – 2026-12-05
 

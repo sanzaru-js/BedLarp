@@ -51,6 +51,8 @@ use crate::shadow::Shadow;
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
 const COPIES: u32 = 1023;
+type CopyNumber = u16;
+const _: () = assert!(COPIES <= CopyNumber::MAX as u32);
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -63,19 +65,18 @@ const SECTION: u64 = crate::pieces::LARGE;
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
-    /// What the CPU wrote to the directory, two dwords a page: read here,
-    /// not through the mapping (shaders never write the directory, and a
-    /// directory in the card's memory is slow to read from the CPU).
-    entries: Vec<u32>,
+    /// CPU mirror of directory copy numbers only. Zero means no copy;
+    /// page offsets live only in the GPU-facing directory.
+    copy_numbers: Vec<CopyNumber>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), u32>,
-    /// Numbers given back, free.
-    free: Vec<u32>,
+    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    /// Zero-based copy indices given back, free.
+    free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
     /// Per host view heap (by address): the first slot of its run, the
@@ -134,6 +135,68 @@ const IDLE_FRAMES: u64 = 8;
 /// number (diagnostics).
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Copies let go because only this table still held them
+/// ([`Memory::orphans`]), since the start, and their bytes.
+static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a numbered copy is let go: only this table holds it (`holders`,
+/// the strong count of its `Arc`, is 1) and nothing named it for
+/// [`IDLE_FRAMES`] frames. Every table that hands a copy out holds it (a
+/// title buffer's entry, the windows', the pieces', the fed heap), and so
+/// does every list that reads or writes it until its reset: held by none,
+/// its title buffer was released or replaced, no ask finds it again and
+/// nothing brings it up to date. Its pages are emptied as for any number
+/// given back, so a shader that still reaches one notes a fault and the
+/// page gets the copy that answers for the memory now.
+fn orphaned(holders: usize, used: u64, now: u64) -> bool {
+    holders == 1 && used + IDLE_FRAMES <= now
+}
+
+/// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
+/// set. A shader that reaches such a copy's pages after it is let go reads
+/// zeros for a frame where it read the copy's last contents, which no run
+/// in the world has been checked for yet (#468).
+fn orphans_let_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+}
+
+/// What [`Memory::orphans`] gave, let go when dropped: declared before the
+/// table's guard, so with its lock let go, and once no submission running
+/// now may still read them (`crate::host::retire`).
+struct LetGo(Vec<Arc<Shadow>>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        for shadow in self.0.drain(..) {
+            crate::host::retire(shadow);
+        }
+    }
+}
+
+/// For the memory line (`crate::shadow::memory_line`): the copies numbered
+/// now and their bytes, of them those nothing named in the last
+/// [`IDLE_FRAMES`] frames and their bytes, and [`ORPHANS`].
+pub(crate) fn held() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = [0u64; 6];
+    if let Some(m) = memory().as_ref() {
+        let now = crate::frame::current();
+        for c in m.copies.iter().flatten() {
+            let (_, len) = c.span();
+            out[0] += 1;
+            out[1] += len;
+            if c.used.get() + IDLE_FRAMES <= now {
+                out[2] += 1;
+                out[3] += len;
+            }
+        }
+    }
+    out[4] = ORPHANS[0].load(Relaxed);
+    out[5] = ORPHANS[1].load(Relaxed);
+    out
+}
 
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
@@ -205,7 +268,7 @@ impl Memory {
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
             directory,
-            entries: vec![0; dwords as usize],
+            copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
             copies: Vec::new(),
             by_shadow: HashMap::new(),
@@ -227,9 +290,9 @@ impl Memory {
         if page >= u64::from(MEMORY_PAGES) - 1 {
             return Err("past the directory");
         }
-        let n = self.entry(page).0;
+        let n = self.copy_number(page);
         if n != 0 {
-            if let Some(Some(c)) = self.copies.get(n as usize - 1) {
+            if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
                 c_used(c, self.now);
             }
             return Ok(());
@@ -267,7 +330,7 @@ impl Memory {
         });
         let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
         let n = match self.by_shadow.get(&key) {
-            Some(&n) => n as usize,
+            Some(&n) => usize::from(n),
             None => {
                 let Some(n) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -282,7 +345,10 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
-                self.by_shadow.insert(key, n as u32);
+                self.by_shadow.insert(
+                    key,
+                    CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
+                );
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
@@ -294,8 +360,12 @@ impl Memory {
                 };
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.entry(at / PAGE).0 == 0 {
-                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
+                    if self.copy_number(at / PAGE) == 0 {
+                        self.fill(
+                            at / PAGE,
+                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                            (at - first) as u32,
+                        );
                         pages.push((at / PAGE) as u32);
                     }
                     at += PAGE;
@@ -311,8 +381,12 @@ impl Memory {
             }
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
-        if self.entry(page).0 == 0 {
-            self.fill(page, n as u32 + 1, offset as u32);
+        if self.copy_number(page) == 0 {
+            self.fill(
+                page,
+                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                offset as u32,
+            );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
             }
@@ -323,36 +397,34 @@ impl Memory {
         Ok(())
     }
 
-    /// Directory entry `page` as the CPU wrote it: the copy's number (0:
-    /// none), the page's byte offset in it.
-    fn entry(&self, page: u64) -> (u32, u32) {
-        let at = page as usize * 2;
-        (self.entries[at], self.entries[at + 1])
+    /// Copy number for a directory page (0: no copy).
+    fn copy_number(&self, page: u64) -> CopyNumber {
+        self.copy_numbers[page as usize]
     }
 
     /// Fills directory entry `page`: the offset first, then the number, so
     /// that a shader that sees the number sees the offset too (the fence
     /// keeps the order for a directory in the card's memory, whose mapping
     /// combines writes).
-    fn fill(&mut self, page: u64, n: u32, offset: u32) {
-        let at = page as usize * 2;
-        self.entries[at + 1] = offset;
-        self.entries[at] = n;
+    fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
+        let page = page as usize;
+        let at = page * 2;
+        self.copy_numbers[page] = n;
         // SAFETY: inside the directory's mapping.
         unsafe {
             let entry = self.directory.1.add(at);
             entry.add(1).write_volatile(offset);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(n);
+            entry.write_volatile(u32::from(n));
         }
     }
 
     /// Empties directory entry `page`: the number first, so that a shader
     /// that sees no number reads no offset.
     fn empty(&mut self, page: u64) {
-        let at = page as usize * 2;
-        self.entries[at] = 0;
-        self.entries[at + 1] = 0;
+        let page = page as usize;
+        let at = page * 2;
+        self.copy_numbers[page] = 0;
         // SAFETY: inside the directory's mapping.
         unsafe {
             let entry = self.directory.1.add(at);
@@ -367,7 +439,7 @@ impl Memory {
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
     fn number(&mut self) -> Option<usize> {
         if let Some(n) = self.free.pop() {
-            return Some(n as usize);
+            return Some(usize::from(n));
         }
         if self.copies.len() < COPIES as usize {
             self.copies.push(None);
@@ -382,7 +454,7 @@ impl Memory {
             .min_by_key(|(_, c)| c.used.get())
             .map(|(n, _)| n)?;
         self.give_back(n);
-        self.free.pop().map(|n| n as usize)
+        self.free.pop().map(usize::from)
     }
 
     /// Takes number `n` (an index) from its copy: the directory pages that
@@ -391,17 +463,51 @@ impl Memory {
     /// next brought up to date, and the copy is let go by its other holders
     /// in their time.
     fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
-        };
+        drop(self.take_back(n));
+    }
+
+    /// [`Memory::give_back`], with the copy that had the number.
+    fn take_back(&mut self, n: usize) -> Option<Numbered> {
+        let c = self.copies.get_mut(n).and_then(Option::take)?;
+        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
         for &page in &c.pages {
-            if self.entry(u64::from(page)).0 == n as u32 + 1 {
+            if self.copy_number(u64::from(page)) == number {
                 self.empty(u64::from(page));
             }
         }
         self.by_shadow.remove(&c.key());
-        self.free.push(n as u32);
+        self.free
+            .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c)
+    }
+
+    /// Takes the numbers from the copies only this table still holds
+    /// ([`orphaned`]) and gives the copies to the caller, who lets them go
+    /// with the table's lock let go. A number was given back only for
+    /// another copy once all [`COPIES`] were out: until then the copy of a
+    /// buffer the title released long ago stayed here, with its host
+    /// buffers, and no other holder was left to free it.
+    fn orphans(&mut self) -> Vec<Arc<Shadow>> {
+        let now = self.now;
+        let numbers: Vec<usize> = self
+            .copies
+            .iter()
+            .enumerate()
+            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
+            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .map(|(n, _)| n)
+            .collect();
+        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        if !gone.is_empty() {
+            // No number was handed out, but the view heaps' slots of these
+            // show the null view from their next look on (`ready`): a slot
+            // keeps the buffer it views.
+            self.handed += 1;
+            ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+        }
+        gone
     }
 
     /// The pages shaders found empty since the last frame: each gets its
@@ -562,6 +668,8 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
+    // Declared before the table's guard: dropped after it.
+    let mut let_go = LetGo(Vec::new());
     let mut guard = memory();
     if guard.is_none() {
         *guard = Memory::new();
@@ -573,6 +681,9 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        if orphans_let_go() {
+            let_go.0.extend(m.orphans());
+        }
     }
     for &address in addresses {
         m.name(address);
@@ -688,4 +799,37 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A numbered copy another holder still has (the table that hands it
+    /// out, a list that reads it) keeps its number however long ago it was
+    /// named: its pages stay as shaders reach them.
+    #[test]
+    fn a_numbered_copy_another_holder_has_keeps_its_number() {
+        for holders in [2, 3, 64] {
+            assert!(!orphaned(holders, 0, 0), "{holders} holders, named this frame");
+            assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
+            assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
+        }
+    }
+
+    /// One only the table holds goes once nothing named it for
+    /// [`IDLE_FRAMES`] frames, and not a frame earlier: the lists recorded
+    /// while it was named have run by then.
+    #[test]
+    fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
+        let used = 100;
+        for now in used..used + IDLE_FRAMES {
+            assert!(!orphaned(1, used, now), "named in frame {used}, asked in frame {now}");
+        }
+        assert!(orphaned(1, used, used + IDLE_FRAMES));
+        assert!(orphaned(1, used, used + 10 * IDLE_FRAMES));
+        // Named in a frame after the one asked about (another thread moved
+        // the frame on): not idle.
+        assert!(!orphaned(1, used, used - 1));
+    }
 }

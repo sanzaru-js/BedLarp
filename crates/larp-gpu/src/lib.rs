@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -53,9 +54,10 @@ pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
-mod mvfg;
+mod xefg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -66,6 +68,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -77,7 +80,6 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
-pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -97,6 +99,8 @@ pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+#[cfg(test)]
+mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;

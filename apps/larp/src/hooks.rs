@@ -39,6 +39,70 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Whether the title is in its mode without an audio output, as the last
+/// [`audio_output_mode`] saw it.
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
+/// gives up on an audio output, and when it has one again after that.
+unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
+        tracing::warn!(
+            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+        );
+    } else if !on && was {
+        tracing::info!("audio: the title has an output again");
+    }
+}
+
+/// Points the early return of the title's audio mix, taken when it has no
+/// output stream, at the function's own exit that gives the stream
+/// manager's lock back, and says when the title runs without an output
+/// (`larp_game::hooks::AudioMixUnlock`), if it is a build we have them
+/// for. Without the first, once the title's setup of the playback device
+/// has failed the audio thread waits for the lock forever and the title
+/// breaks when an effect command buffer is full. Call before the title
+/// runs.
+pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
+        );
+        return;
+    };
+    let f = &p.no_output;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
+    // which is whole instructions without a relative operand.
+    if let Err(e) = unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+        tracing::warn!("hook: audio output mode not watched: {e}");
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a read of its code.
+    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
+        return;
+    };
+    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
+    // one of the same length to another exit of the same function.
+    match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
@@ -164,6 +228,55 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
+/// `slot_ensure` as it was, and the title's lock functions and the range
+/// allocator's lock token, as addresses (`larp_game::hooks::RangeAllocator`).
+static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
+static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// In place of `slot_ensure(owner, size, slot)`: the function, with the range
+/// allocator's lock held from its unlocked size check to its last allocation, so
+/// two workers cannot both allocate a slot's live node. The lock is the title's
+/// own and recursive: the frees and allocations inside take it again as they did.
+extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
+    let [lock_fn, unlock_fn, lock] = [0, 1, 2].map(|i| RANGE_LOCK[i].load(Ordering::Acquire));
+    // SAFETY: the title's function as it was and its lock functions, whose
+    // addresses were stored before the detour was placed; the registers reach
+    // the function as its caller set them.
+    unsafe {
+        let original: extern "system" fn(u64, u64, u64) -> u64 = std::mem::transmute(SLOT_ENSURE.load(Ordering::Acquire));
+        let enter: extern "system" fn(usize) = std::mem::transmute(lock_fn);
+        let leave: extern "system" fn(usize) = std::mem::transmute(unlock_fn);
+        enter(lock);
+        let result = original(owner, size, slot);
+        leave(lock);
+        result
+    }
+}
+
+/// Detours the title's `slot_ensure` in the image at `base` to run under its
+/// range allocator's lock, if it is a build we have the offsets for
+/// (`larp_game::hooks::RangeAllocator`). Without it two workers can link one
+/// node twice, and the title hangs minutes to hours into play at a busy place
+/// and ends at its watchdog. Call before the title runs.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        tracing::warn!("hook: none for this build (range allocator): its race can hang the title");
+        return;
+    };
+    for (i, rva) in [r.lock_fn, r.unlock_fn, r.lock].into_iter().enumerate() {
+        RANGE_LOCK[i].store(base + rva, Ordering::Release);
+    }
+    let f = r.slot_ensure;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // `detour` compares the entry's bytes; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, slot_ensuring as *const () as usize, &SLOT_ENSURE)
+    } {
+        Ok(()) => tracing::info!("hook: range allocator's slot_ensure at title+{:#x} runs under its lock", f.rva),
+        Err(e) => tracing::warn!("hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; its race can hang the title", f.rva),
+    }
+}
+
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
@@ -850,12 +963,20 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read. The two are never on together on one card (a
+/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
+/// for the day one does.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();

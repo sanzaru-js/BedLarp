@@ -152,7 +152,7 @@ const GS_ALLOC_REQ: u16 = 9;
 /// primitives whatever their meshlet holds, and write every primitive twice, lost the device
 /// (a page fault in the driver's memory); exact counts got past it. Device losses with a page
 /// fault outside every resource in indirect mesh draws look the same on AMD RDNA 2.
-fn mesh_counts_exact() -> bool {
+pub(super) fn mesh_counts_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
@@ -2071,6 +2071,11 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`set_host_amd`] said the host GPU is AMD.
+pub(super) fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -2085,18 +2090,17 @@ pub fn bvh_fences_enabled() -> bool {
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card
-/// whose driver reports no byte offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that
-/// lost the device did and no RDNA 3 or 4 card does.
+/// Tells the translator whether the host GPU is AMD RDNA 2 under Windows: an RX 6000 card by its
+/// PCI device id, or an AMD card the host's table does not know whose driver reports no byte
+/// offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that lost the device did. An RX 7000
+/// or RX 9000 card is not RDNA 2 even when an old driver offers no byte offset views (larp-amd #80).
 pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether a heap index that is not marked non-uniform is read as one value for the wave
 /// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on AMD hosts (RDNA 2 needs it; RX 7000/9000 cards lost the device the same
-/// way in a few programs, and one got past it with it on), else off;
-/// `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
 ///
 /// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
 /// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
@@ -2110,24 +2114,125 @@ pub fn heap_first_lane() -> bool {
     match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        _ => {
+            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 }
 
-/// Whether a pixel program's live-quad test (`quad_live`: helper lanes and quad reads ahead of a
-/// discard) is made: off by default on [`set_host_rdna2`] hosts, on elsewhere;
-/// `LARP_QUAD_LIVE=0|1` overrides. Off, the quad counts as live (as where the test cannot be
-/// made). Why: on AMD RDNA 2 under Windows, `createHandleFromHeap` inside the divergent code that
-/// test makes faulted even with a non-uniform index (a tester's measurements on an RX 6750 XT),
-/// and with heap indices read as one value ([`heap_first_lane`]) an RX 6800 XT still lost the
-/// device some seconds into the world.
-pub fn quad_live_on() -> bool {
-    match std::env::var("LARP_QUAD_LIVE").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        // (on everywhere again: off on RDNA 2 left characters drawn as their hair alone)
-        _ => true,
+/// Whether a pixel program's `dx.op.discard; ret void` exits are made one exit
+/// (`Module::unify_pixel_discards`, as DXC's `UnifyFunctionExitNodes` leaves them).
+/// `LARP_DEFER_DISCARDS=1` turns it on, `0` or unset leaves it off.
+///
+/// Why: a report of 0x887A0006 on RX 6000 (larp-amd pull request 61) traces the
+/// page faults to AMD's Windows compiler reviving killed quads in pixel programs with
+/// more than one discard exit ahead of whole-quad sampling. An alternative to
+/// `LARP_NO_LIVE_QUADS`, whose form makes the driver's compiler very slow on AMD.
+pub fn defer_pixel_discards() -> bool {
+    matches!(std::env::var("LARP_DEFER_DISCARDS").ok().as_deref().map(str::trim), Some("1"))
+}
+
+/// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
+/// in [`super::shader::Shader::heap_handle`], by the 16-hex-digit hash the log names them by.
+///
+/// Why: in these compute programs larp's own lowering gives the lanes of one wave different
+/// indices (a scalar joined behind a per-lane branch: the slot index in some lanes, 0 in the
+/// others) without the mark, so the index may be read from one lane, ours or the driver's. On
+/// RDNA 2 the wave then samples a slot that holds another kind of view: a page fault outside
+/// every resource. 3e28ebd6128bd351 is the first-cutscene and damage-effect crash (issue #13,
+/// where an RX 6650 XT compiled and ran it marked without the fault; the same program in
+/// testers' Radeon GPU Detective captures).
+///
+/// On by default on [`set_host_rdna2`] AMD hosts with that one program. 3e7c51f5a390d0f0
+/// (indirect light, running at the crash in #19) is not in the default: one RX 6800 XT run with
+/// it marked (wizard369op/wizardslop issue #1) is all there is, so testers opt in.
+/// `LARP_HEAP_NONUNIFORM`: unset, empty or `default` the host's default; `on`/`1` the default
+/// list on any host; `off`/`0`/`none` none; or hashes of 16 hex digits (`0x` allowed) separated
+/// by commas, which replace the list (`default` among them adds the default list). A value with
+/// none of these keeps the default. Marking every index of non-pixel programs made amdxc64 crash
+/// on an RX 7800 XT, so it stays a short list.
+pub fn heap_nonuniform_programs() -> Vec<u64> {
+    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+    let host = || {
+        if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+            && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            RDNA2.to_vec()
+        } else {
+            Vec::new()
+        }
+    };
+    let value = std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default();
+    parse_heap_nonuniform(&value, host(), RDNA2)
+}
+
+/// [`heap_nonuniform_programs`] of the value `value`, with `host` the host's default list and
+/// `forced` the list `on` gives.
+fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => host,
+        "off" | "0" | "none" | "false" | "no" => Vec::new(),
+        "on" | "1" | "true" | "yes" => forced.to_vec(),
+        list => {
+            let mut programs = Vec::new();
+            let mut understood = false;
+            for token in list.split(',').map(str::trim) {
+                if token == "default" {
+                    programs.extend(host.iter().copied());
+                    understood = true;
+                    continue;
+                }
+                let digits = token.strip_prefix("0x").unwrap_or(token);
+                if digits.len() == 16 {
+                    if let Ok(h) = u64::from_str_radix(digits, 16) {
+                        programs.push(h);
+                        understood = true;
+                    }
+                }
+            }
+            if understood { programs } else { host }
+        }
     }
+}
+
+#[cfg(test)]
+mod heap_nonuniform_tests {
+    use super::parse_heap_nonuniform as parse;
+    const A: u64 = 0x3e28_ebd6_128b_d351;
+    const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn default_and_off() {
+        assert_eq!(parse("", vec![A], &[A]), vec![A]);
+        assert_eq!(parse(" Default ", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("", vec![], &[A]), Vec::<u64>::new());
+        for off in ["off", "0", "NONE", "false", "no"] {
+            assert!(parse(off, vec![A], &[A]).is_empty(), "{off}");
+        }
+        for on in ["on", "1", "TRUE", "yes"] {
+            assert_eq!(parse(on, vec![], &[A]), vec![A], "{on}");
+        }
+    }
+
+    #[test]
+    fn lists_and_junk() {
+        assert_eq!(parse("3e28ebd6128bd351,3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        assert_eq!(parse("0x3E7C51F5A390D0F0", vec![A], &[A]), vec![B]);
+        assert_eq!(parse("default, 3e7c51f5a390d0f0", vec![A], &[A]), vec![A, B]);
+        // nothing understood: the host's default stays
+        assert_eq!(parse("compute", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("all", vec![A], &[A]), vec![A]);
+        assert_eq!(parse("3e28ebd6", vec![A], &[A]), vec![A]);
+    }
+}
+
+/// Whether the program being emitted ([`super::by_hash::current_hash`]) is one of
+/// [`heap_nonuniform_programs`].
+pub(super) fn heap_nonuniform_here() -> bool {
+    let hash = super::by_hash::current_hash();
+    hash != 0 && heap_nonuniform_programs().contains(&hash)
 }
 
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
@@ -2340,6 +2445,12 @@ thread_local! {
 /// ([`with_forced_wave32`]).
 pub(super) fn host_runs_wave64() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// The widest waves the host runs, as [`set_host_max_wave`] was told (0: not told): part of
+/// what a translation was made with (the shader cache keys on it).
+pub fn host_max_wave() -> u32 {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
@@ -6549,7 +6660,7 @@ impl<'a> Lower<'a> {
         }
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
-        if !self.s.pixel || at != Some(self.cur_ir) || !quad_live_on() {
+        if !self.s.pixel || at != Some(self.cur_ir) {
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
@@ -8796,10 +8907,8 @@ impl<'a> Lower<'a> {
     /// typed loads do (channels past the format's read 0, 0, 0, 1).
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
-    // bytes or more as dword-aligned. Norm formats divide, which the AMD
-    // driver does 1 ULP off the hardware's correctly rounded conversion for
-    // some values; correct it with an integer check if a title compares
-    // converted values exactly.
+    // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
+    // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
@@ -8857,20 +8966,55 @@ impl<'a> Lower<'a> {
                 l.s.m.bin(c, Bin::AShr, t, k)
             };
             let f32t = self.s.t.f32;
+            // A normalized format's ends are exactly 1.0 and -1.0, and every
+            // code between gives the float nearest its quotient, as the
+            // console's buffer unit converts it: the host's division is not
+            // exact (AMD gave some codes one ulp off), and titles truncate
+            // `x * (2^n - 1)` back to the code (a material index in a vertex
+            // colour's alpha). (VIctory da82e444, by cool_fox 9a6c829d6.)
             let x = match numeric {
                 Numeric::Unorm => {
-                    let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                    let max = self.s.m.f32((((1u64 << w) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                    let top = (1u64 << w) - 1;
+                    let q = if w <= 16 {
+                        let q = self.norm_quotient(field, w);
+                        self.as_float(q)
+                    } else {
+                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                        let max = self.s.m.f32((top as f32).to_bits());
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
+                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
+                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
+                    let q = self.s.m.select(c, at_top, one, q);
                     float(self, q)
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
-                    let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
-                    let max = self.s.m.f32((((1u64 << (w - 1)) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
-                    let lo = self.s.m.f32((-1.0f32).to_bits());
-                    let q = self.binary(35, q, lo);
+                    let top = (1u32 << (w - 1)) - 1;
+                    let q = if w <= 17 {
+                        // The magnitude's quotient, signed (codes at and
+                        // below -top are -1.0 below).
+                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
+                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
+                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
+                        let m = self.s.m.select(c, neg, minus, s);
+                        let q = self.norm_quotient(m, w - 1);
+                        let sign = self.s.m.select(c, neg, sign, zero);
+                        let q = self.s.m.bin(c, Bin::Or, q, sign);
+                        self.as_float(q)
+                    } else {
+                        let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                        let max = self.s.m.f32((top as f32).to_bits());
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
+                    // The lowest value is -1.0 too, as is the one above it.
+                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
+                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
+                    let q = self.s.m.select(c, at_top, one, q);
+                    let low = self.s.m.i32(top.wrapping_neg());
+                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
+                    let q = self.s.m.select(c, at_bottom, minus_one, q);
                     float(self, q)
                 }
                 Numeric::Uscaled => {
@@ -8910,6 +9054,144 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
+    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
+    /// a normalized code. The host's division is not exact (the RX 6700 XT
+    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
+    /// and titles truncate `x * d` back to the code (a material index in a
+    /// vertex colour's alpha), which a quotient one ulp low turns into the
+    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
+    ///
+    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
+    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
+    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
+    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
+    /// its highest dropped bit is set, and the result is that integer (at
+    /// most 2^24, so its conversion is exact on any host) scaled by a power
+    /// of two; `Q` itself when it fits, the quotient's further bits then
+    /// lying below half an ulp. That holds for every code of every width but
+    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
+    /// which take [`Self::exact_norm`]. The host's conversion of a larger
+    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
+    fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if matches!(w, 11 | 12) {
+            return self.exact_norm(a, w);
+        }
+        let c = self.cur;
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
+        let (one, kv) = (k(self, 1), k(self, kk));
+        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
+        if r != 1 {
+            let (rv, dv) = (k(self, r), k(self, d));
+            let t = self.s.m.bin(c, Bin::Mul, a, rv);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            q = self.s.m.bin(c, Bin::Add, q, more);
+        }
+        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
+        // converts exactly (fewer than 25 bits); none when `q` fits.
+        let k8 = k(self, 8);
+        let top = self.s.m.bin(c, Bin::LShr, q, k8);
+        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
+        let top = self.as_int(top);
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::LShr, top, k23);
+        let bias = k(self, 127 + 15);
+        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
+        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
+        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
+        let shift = self.s.m.select(c, fits, zero, shift);
+        // Rounded up when the highest dropped bit is set: `a / d` is never
+        // exact, so a dropped half is more than half, never a tie.
+        let up = self.s.m.bin(c, Bin::Shl, q, one);
+        let up = self.s.m.bin(c, Bin::LShr, up, shift);
+        let up = self.s.m.bin(c, Bin::And, up, one);
+        let m = self.s.m.bin(c, Bin::LShr, q, shift);
+        let m = self.s.m.bin(c, Bin::Add, m, up);
+        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
+        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
+        let b95 = k(self, 127 - 32);
+        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
+        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
+        let scale = self.as_float(scale);
+        let f = self.s.m.bin(c, Bin::Mul, f, scale);
+        self.as_int(f)
+    }
+
+    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
+    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
+    /// formats near 0), then rounded to 24 bits to nearest even with the
+    /// remainder as sticky bit, and assembled as float bits.
+    fn exact_norm(&mut self, a: V, w: u32) -> V {
+        let c = self.cur;
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
+        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
+        let kv = k(self, kk);
+        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
+        let mut rem = a;
+        if r != 1 {
+            let rv = k(self, r);
+            let t = self.s.m.bin(c, Bin::Mul, a, rv);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            q = self.s.m.bin(c, Bin::Add, q, more);
+            rem = self.s.m.bin(c, Bin::URem, t, dv);
+        }
+        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
+        // shift below is added.
+        let mut bias = k(self, 127 + 23 - 32);
+        if kk < 1 << 24 {
+            // Fewer than 25 bits for the smallest codes: 8 more.
+            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            let rest = self.s.m.bin(c, Bin::URem, t, dv);
+            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
+            let wide = self.s.m.bin(c, Bin::Or, wide, more);
+            let limit = k(self, 1 << 24);
+            let small = self.s.m.cmp(c, pred::IULT, q, limit);
+            q = self.s.m.select(c, small, wide, q);
+            rem = self.s.m.select(c, small, rest, rem);
+            let b40 = k(self, 127 + 23 - 40);
+            bias = self.s.m.select(c, small, b40, bias);
+        }
+        // Bits to drop: the bit length less 24, 1 to 8.
+        let mut shift = one;
+        for bit in 25..32 {
+            let at = k(self, 1 << bit);
+            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
+            let add = self.s.m.select(c, ge, one, zero);
+            shift = self.s.m.bin(c, Bin::Add, shift, add);
+        }
+        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
+        let below = self.s.m.bin(c, Bin::Sub, shift, one);
+        let half = self.s.m.bin(c, Bin::LShr, q, below);
+        let half = self.s.m.bin(c, Bin::And, half, one);
+        let low = self.s.m.bin(c, Bin::Shl, one, below);
+        let low = self.s.m.bin(c, Bin::Sub, low, one);
+        let low = self.s.m.bin(c, Bin::And, q, low);
+        let rest = self.s.m.bin(c, Bin::Or, low, rem);
+        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
+        let odd = self.s.m.bin(c, Bin::And, mant, one);
+        let tie = self.s.m.select(c, sticky, one, odd);
+        let up = self.s.m.bin(c, Bin::And, half, tie);
+        let mant = self.s.m.bin(c, Bin::Add, mant, up);
+        // Rounding up to 2^24 moves to the next exponent.
+        let k24 = k(self, 24);
+        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
+        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
+        let e = self.s.m.bin(c, Bin::Add, bias, shift);
+        let e = self.s.m.bin(c, Bin::Add, e, carry);
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::Shl, e, k23);
+        let fraction = k(self, 0x7F_FFFF);
+        let m = self.s.m.bin(c, Bin::And, mant, fraction);
+        let bits = self.s.m.bin(c, Bin::Or, e, m);
+        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
+        self.s.m.select(c, is_zero, zero, bits)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -9477,8 +9759,38 @@ impl<'a> Lower<'a> {
     /// The bytes per element of the buffer view `src` names, if the program
     /// picks it from the view heap at an index it computes (root type
     /// `ResourceHeap`): read from the host's table by heap slot in the
-    /// current block.
+    /// current block, without the bits that say more of the view
+    /// ([`super::shader::VIEW_STRIDE_BITS`]).
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let word = self.slot_word(src)?;
+        Ok(word.map(|word| {
+            let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+            self.s.m.bin(self.cur, Bin::And, word, bits)
+        }))
+    }
+
+    /// Whether the typed buffer view `src` names is one of an integer format,
+    /// and whether a signed one ([`super::shader::VIEW_INTEGER`]), as
+    /// [`Self::slot_stride`] reads the host's table (`None`: a view the
+    /// program does not pick from the heap).
+    fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+        let Some(word) = self.slot_word(src)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let [int, signed] = [super::shader::VIEW_INTEGER, super::shader::VIEW_SIGNED].map(|bit| {
+            let bit = self.s.m.i32(bit);
+            let x = self.s.m.bin(c, Bin::And, word, bit);
+            self.s.m.cmp(c, pred::NE, x, zero)
+        });
+        Ok(Some((int, signed)))
+    }
+
+    /// The host's dword for the buffer view `src` names, if the program
+    /// picks it from the view heap: its stride and kind
+    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
+    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
@@ -13726,9 +14038,18 @@ impl<'a> Lower<'a> {
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
             if d16 {
                 // Moving halves (`halves`), each 16 bits as they are.
-                // Otherwise:
-                // shortcut: d16 data is taken as f16 (integer formats would
-                // keep 16 bits), widened for the 32-bit float store.
+                // Otherwise d16 data is taken as f16, widened for the 32-bit
+                // float store; through a view of an integer format the
+                // program picks from the heap, as the host's table of
+                // strides marks it ([`Self::integer_view`]), it is a 16-bit
+                // integer, zero- or sign-extended (VIctory 4243a96a, by
+                // cool_fox 9a6c829d6: the face network keeps its tensors in
+                // UINT views). The handle stays a float one, whose bits the
+                // drivers pass.
+                // shortcut: a view a table holds at a place not every access
+                // through which moves halves, or that the program picks from
+                // a table at run time, is still taken as one of floats.
+                let integer = if typed && !halves { self.integer_view(src)? } else { None };
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
@@ -13745,7 +14066,16 @@ impl<'a> Lower<'a> {
                     let f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    wide.push(self.as_int(f));
+                    let mut w = self.as_int(f);
+                    if let Some((int, signed)) = integer {
+                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                        let zero_ext = self.s.m.bin(c, Bin::And, x, low);
+                        let up = self.s.m.bin(c, Bin::Shl, x, k16);
+                        let sign_ext = self.s.m.bin(c, Bin::AShr, up, k16);
+                        let n = self.s.m.select(c, signed, sign_ext, zero_ext);
+                        w = self.s.m.select(c, int, n, w);
+                    }
+                    wide.push(w);
                 }
                 vals = wide;
             }
@@ -13857,7 +14187,10 @@ impl<'a> Lower<'a> {
         };
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); moving
-            // halves (`halves`), the 16 bits of each as they are.
+            // halves (`halves`), the 16 bits of each as they are, and so
+            // the low 16 bits of each through an integer view the program
+            // picks from the heap (see the stores above).
+            let integer = if typed && !halves { self.integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
@@ -13868,7 +14201,16 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
                         // (rounded to nearest even by the memory unit, as image d16 data)
-                        self.f16_bits(f, false)
+                        let h = self.f16_bits(f, false);
+                        match integer {
+                            Some((int, _)) => {
+                                let bits = self.as_int(f);
+                                let low = self.s.m.i32(0xffff);
+                                let low = self.s.m.bin(c, Bin::And, bits, low);
+                                self.s.m.select(c, int, low, h)
+                            }
+                            None => h,
+                        }
                     };
                     x = Some(match x {
                         Some(hi) => {

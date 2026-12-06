@@ -34,6 +34,11 @@ windows = { workspace = true, features = [
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
+# The digest of shader_cache.rs the shader cache keys on (`build.rs`, `../larp-shader/src_hash.rs`).
+blake3.workspace = true
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

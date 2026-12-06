@@ -5,11 +5,6 @@
 //!   on RTX 30-series GPUs.
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
-//! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
-//!   loaded here, first, by its full path, instead of while Windows starts the process (the
-//!   log and the run summary say which `winmm.dll` was loaded and from where).
-//! - `LARP_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
-//!   the above load, for mods that only start in a host program they know.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -154,67 +149,3 @@ pub fn load_mods() {
         }
     }
 }
-
-/// Loads `winmm.dll` (a proxy beside `larp.exe`, else Windows' own), MFG
-/// Unlocker and `mods\`, in that order. `host` (from `host_name::apply`,
-/// called before anything else that can load a mod) is dropped, and the main
-/// module's real name back, when they are loaded.
-pub fn load_all(host: crate::host_name::Guard) {
-    load_winmm(host.shown_as());
-    load_mfg();
-    load_mods();
-    drop(host);
-}
-
-/// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
-/// `larp.exe`, loaded by its full path, or Windows' own. A library loaded
-/// earlier (NVIDIA's, for one) may already have pulled the proxy in.
-#[cfg(windows)]
-fn load_winmm(host_name: Option<&str>) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("winmm.dll")))
-        .filter(|p| p.is_file());
-    let name = wide("winmm.dll".as_ref());
-    // SAFETY: NUL-terminated name.
-    let mut module = unsafe { GetModuleHandleW(name.as_ptr()) };
-    let already = !module.is_null();
-    if module.is_null() {
-        let target = beside.as_ref().map_or(name.clone(), |p| wide(p.as_os_str()));
-        // SAFETY: NUL-terminated path or name.
-        module = unsafe { LoadLibraryW(target.as_ptr()) };
-    }
-    if module.is_null() {
-        tracing::warn!("winmm.dll did not load");
-        eprintln!("mods: winmm.dll did not load.");
-        return;
-    }
-    let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
-    let mut system = [0u16; 260];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
-    let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
-    let when = if already { "already loaded at startup" } else { "loaded now" };
-    let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
-    tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
-    println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
-    if is_system && beside.is_some() {
-        tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
-    }
-}
-
-#[cfg(not(windows))]
-fn load_winmm(_host_name: Option<&str>) {}

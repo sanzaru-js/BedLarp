@@ -30,12 +30,11 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
-pub mod mousehook;
 pub mod modules;
+pub mod mousehook;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
-pub mod mapmouse;
 pub mod settings;
 
 pub use host::HostPolicy;
@@ -52,6 +51,7 @@ pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
+pub use larp_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

@@ -79,8 +79,7 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// Whether the menu is shown (mouse and keyboard lets the mouse go and the map's mouse stays out
-/// of the way while it is).
+/// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
 pub fn is_open() -> bool {
     state().as_ref().is_some_and(|s| s.menu.open)
 }
@@ -239,6 +238,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if def.target == Target::Upscaler
+        && s.live
+        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && taa.wanted.is_none()
+        && taa.running.is_none()
+        && taa.env.is_none()
+    {
+        taa.queued = Some(None);
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

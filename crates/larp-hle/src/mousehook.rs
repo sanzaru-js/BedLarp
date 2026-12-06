@@ -542,12 +542,8 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    // Only with mouse and keyboard on at the start (`LARP_MNK=1`): some players' games stopped
-    // at the start with the hooks of 2026.12.05-amd-4 placed for everyone (cause not known).
-    // Switched on later in the F10 menu, mouse and keyboard then has no 1:1 camera.
-    if !mnk::enabled() {
-        return;
-    }
+    // (also with mouse and keyboard off at the start: the F10 menu may turn it on; the hook
+    // acts only while it is on, `look_returned`)
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
@@ -583,17 +579,4 @@ pub unsafe fn install(base: usize) {
             tracing::warn!(error = %e, "mouse and keyboard: mouse camera hook not placed");
         }
     }
-}
-
-/// Upstream's direct mouse camera (`LARP_MOUSE_CAMERA=direct`, `gameinput::mouse`) is not
-/// used here: the camera hook above (mouse and keyboard, `LARP_MNK=1`) takes the mouse. These
-/// keep its callers as they were: no motion is taken, so the mouse turns the right stick.
-pub fn add_motion(_dx: i32, _dy: i32) {}
-
-/// See [`add_motion`].
-pub fn clear_motion() {}
-
-/// See [`add_motion`]: never live, so `gameinput::mouse` keeps the right stick.
-pub fn camera_live() -> bool {
-    false
 }

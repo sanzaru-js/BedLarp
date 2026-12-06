@@ -22,10 +22,22 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// the element index by it; the program's code does not say it, and the
 /// used-resource list only names what tables hold. A shader that has this
 /// root SRV also tells the host that the buffer views of the whole heap
-/// must be ready when it runs, not only those its tables name.
+/// must be ready when it runs, not only those its tables name. The dword's
+/// top bits say more of a typed buffer view ([`VIEW_INTEGER`],
+/// [`VIEW_SIGNED`]): a reader of the stride takes [`VIEW_STRIDE_BITS`].
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
+/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
+/// channels' low 16 bits, not halves converted to and from floats (the
+/// face network keeps its tensors in `R16G16B16A16_UINT` and `R16_UINT`
+/// views). After VIctory 4243a96a (by cool_fox 9a6c829d6).
+pub const VIEW_INTEGER: u32 = 1 << 31;
+/// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
+pub const VIEW_SIGNED: u32 = 1 << 30;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
@@ -650,11 +662,21 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): an index without the
-        // non-uniform mark is read as one value for the wave first, ahead of the clamps below,
-        // so the driver makes the handle from a scalar (not in compute programs lowered in lane
-        // pairs, which take no wave operation in a lane branch; nothing for a constant).
+        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
+        // index without the non-uniform mark is read as one value for the wave first, ahead of
+        // the clamps below, so the driver makes the handle from a scalar (a tester's
+        // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
+        // that faulted; nothing for a constant). Other programs are left as they are: there such
+        // an index is often a lane's own (a compute program's thread), and the first lane's value
+        // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
+        // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
+        // RX 7800 XT while the pipelines were made.
+        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
+        // hold different indices without the mark) have every non-constant index marked.
+        let nonuniform = nonuniform
+            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
         let index = if super::lower::heap_first_lane()
+            && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
             && !super::lower::in_lane_pairs()
@@ -1090,6 +1112,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if kind == 0 && super::lower::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
