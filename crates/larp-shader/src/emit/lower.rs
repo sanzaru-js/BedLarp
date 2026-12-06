@@ -152,7 +152,7 @@ const GS_ALLOC_REQ: u16 = 9;
 /// primitives whatever their meshlet holds, and write every primitive twice, lost the device
 /// (a page fault in the driver's memory); exact counts got past it. Device losses with a page
 /// fault outside every resource in indirect mesh draws look the same on AMD RDNA 2.
-fn mesh_counts_exact() -> bool {
+pub(super) fn mesh_counts_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
@@ -2445,6 +2445,12 @@ thread_local! {
 /// ([`with_forced_wave32`]).
 pub(super) fn host_runs_wave64() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// The widest waves the host runs, as [`set_host_max_wave`] was told (0: not told): part of
+/// what a translation was made with (the shader cache keys on it).
+pub fn host_max_wave() -> u32 {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a

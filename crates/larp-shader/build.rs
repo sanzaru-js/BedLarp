@@ -40,4 +40,15 @@ fn main() {
     let digest = src_hash::digest(&root, &files).expect("larp-shader sources read");
     println!("cargo:rustc-env=LARP_SHADER_SOURCES={digest}");
     println!("cargo:rustc-env=LARP_SHADER_SOURCE_FILES={}", files.len());
+    // The manifest verifies other sources (or none): the shader cache keys
+    // on the sources then (`emit::key`), and every change to the code
+    // translates every shader again until the check tool is run.
+    let manifest = std::fs::read_to_string(root.join("translation-manifest.txt")).unwrap_or_default();
+    let verified = manifest.lines().find_map(|l| l.strip_prefix("sources ")).map(str::trim);
+    if verified != Some(digest.as_str()) {
+        println!(
+            "cargo:warning=larp-shader: translation-manifest.txt is not for these sources; the shader cache keys on the \
+             sources (run the check tool, larp-gpu shader_manifest, before a release)"
+        );
+    }
 }

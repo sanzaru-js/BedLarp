@@ -16,6 +16,16 @@ fn main() {
     let digest = src_hash::digest(&root, &[std::path::PathBuf::from("src/shader_cache.rs")])
         .expect("src/shader_cache.rs read");
     println!("cargo:rustc-env=LARP_SHADER_CACHE_SOURCE={digest}");
+    // The translation manifest verifies another shader_cache.rs: the shader
+    // cache keys on the sources then (`shader_cache::keyed_by`).
+    println!("cargo:rerun-if-changed=../larp-shader/translation-manifest.txt");
+    let manifest = std::fs::read_to_string(root.join("../larp-shader/translation-manifest.txt")).unwrap_or_default();
+    if manifest.lines().find_map(|l| l.strip_prefix("cache_source ")).map(str::trim) != Some(digest.as_str()) {
+        println!(
+            "cargo:warning=larp-gpu: the translation manifest is not for this shader_cache.rs; the shader cache keys on \
+             the sources (run the check tool, shader_manifest, before a release)"
+        );
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

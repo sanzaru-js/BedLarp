@@ -354,6 +354,14 @@ const STAGED: u32 = 1 << 18;
 /// an index a shader computes into the heap past the title's reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
+/// The view heap's null slot and the end of the title's slots with the
+/// heap every card takes ([`probe_view_limit`] without `LARP_VIEW_HEAP`):
+/// the shader cache's check tool translates with them (`shader_manifest`).
+#[cfg(test)]
+pub(crate) fn portable_view_limits() -> (u32, u32) {
+    (PORTABLE_VIEWS - 1, title_end(PORTABLE_VIEWS))
+}
+
 pub(super) fn title_end(size: u32) -> u32 {
     size.saturating_sub(2 + SINGLES + STAGED)
 }
