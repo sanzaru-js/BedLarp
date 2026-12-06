@@ -1884,6 +1884,14 @@ fn heap_counts() -> [u64; 7] {
     [host, empty, h(H_RETIRED), h(H_RUN), h(H_UNREADY), h(H_DISPATCHES), h(H_NONE_SHOWN)]
 }
 
+/// For the performance panel: the title's build calls the host has built so
+/// far (counted only once host ray tracing is set up; the title builds its
+/// top level every frame while it traces), and whether host ray tracing is
+/// set up.
+pub(crate) fn activity() -> (u64, bool) {
+    (C[C_CALL_BUILDS].load(Ordering::Relaxed), READY.get().is_some_and(Option::is_some))
+}
+
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
     Some(made()?.copies.gpu)
