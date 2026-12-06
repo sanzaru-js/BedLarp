@@ -153,6 +153,10 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+    // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+    // heap reservation always fits.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
