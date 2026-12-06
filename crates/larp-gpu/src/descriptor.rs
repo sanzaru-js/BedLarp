@@ -11,6 +11,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+#[cfg(test)]
+mod read_tests;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -1128,6 +1130,10 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(test)]
+    use read_tests::{read_words, sleep, spin_loop};
+    #[cfg(not(test))]
+    use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = 32u32;
@@ -1155,9 +1161,9 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         // Yielding only to other runnable peers can keep all cores busy.
         if spins_left > 0 {
             spins_left -= 1;
-            std::hint::spin_loop();
+            spin_loop();
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            sleep(std::time::Duration::from_millis(1));
         }
     }
 }
