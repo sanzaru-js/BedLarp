@@ -1557,9 +1557,8 @@ mod tests {
         assert!(untake(base));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
-        if TAKEN_NOW[0].load(Relaxed) == 0 {
-            assert!(!ANY_TAKEN.load(Acquire));
-        }
+        // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
+        // untake buffers of their own meanwhile.)
     }
 
     #[test]
