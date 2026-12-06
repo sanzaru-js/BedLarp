@@ -3839,7 +3839,18 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let desc = null_buffer_view_desc();
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+    crate::shows::wrote(at, None, "null");
+}
+
+/// [`null_buffer_view`]'s description.
+fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -3850,7 +3861,16 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                 ..Default::default()
             },
         },
+    }
+}
+
+/// A texture view that reads zeros with the dimension (and mip and array
+/// counts) of the title's description `words`; 2D if it names none.
+fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(desc) = null_like_desc(words) else {
+        return null_view(at);
     };
+    let Some(host) = host() else { return };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device
@@ -3859,14 +3879,14 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
-/// A texture view that reads zeros with the dimension (and mip and array
-/// counts) of the title's description `words`; 2D if it names none.
-fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+/// [`null_like`]'s description; `None` if `words` names no texture
+/// dimension. Its channels are normalized whatever the title's format:
+/// translated shaders read every texture through a float handle.
+fn null_like_desc(words: &[u32; 10]) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
-        return null_view(at);
+        return None;
     }
-    let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
     w[1] = words[1];
@@ -3879,12 +3899,7 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let mut desc = srv_desc(&w);
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    Some(desc)
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.
@@ -3893,7 +3908,18 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// page faults, so they are not the cause.
 pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let desc = null_view_desc();
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+    crate::shows::wrote(at, None, "null");
+}
+
+/// [`null_view`]'s description.
+fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -3903,13 +3929,7 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                 ..Default::default()
             },
         },
-    };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
-    crate::shows::wrote(at, None, "null");
+    }
 }
 
 #[cfg(test)]
@@ -4275,6 +4295,93 @@ mod tests {
             for dimension in [1, 2, 3, 4, 5, 8] {
                 let desc = null_unordered(&unordered(format, dimension));
                 assert_eq!(channels(desc.Format.0 as u32), Some(Channels::Unsigned), "format {format}");
+            }
+        }
+    }
+
+    /// GPU-based validation, #819: "SRV resource format channel class
+    /// differs ... Component Type Expected: FLOAT/UNORM/SNORM, Component
+    /// Type In Descriptor: UINT" names no null view. A null shader view is
+    /// a texture view of normalized channels in the title's dimension, or a
+    /// raw buffer view, whatever the title's format: none has integer
+    /// channels.
+    #[test]
+    fn gbv_srv_channel_class_uint_in_descriptor_is_no_null_view() {
+        let float = |desc: D3D12_SHADER_RESOURCE_VIEW_DESC| channels(desc.Format.0 as u32) == Some(Channels::Float);
+        assert!(float(null_view_desc()));
+        // R8G8B8A8_UNORM, R32_UINT, R16G16B16A16_SINT, R8_UINT, none, BC7.
+        for format in [28, 42, 14, 62, 0, 98] {
+            // Texture1D to a cube's array.
+            for dimension in 2..=10 {
+                let desc = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+                assert!(float(desc), "format {format}, dimension {dimension}");
+                assert_eq!(desc.ViewDimension.0 as u32, dimension);
+            }
+            // No dimension, a buffer, a structure: the 2D null of `null_view`.
+            for dimension in [0, 1, 11] {
+                assert!(null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+            }
+        }
+        // (The buffer view is raw: validation takes it as of another
+        // dimension than a typed handle's, not as of another class.)
+        let buffer = null_buffer_view_desc();
+        assert_eq!(buffer.Format, DXGI_FORMAT_R32_TYPELESS);
+        // SAFETY: a buffer view's union member.
+        assert_ne!(unsafe { buffer.Anonymous.Buffer }.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0, 0);
+    }
+
+    /// The host takes every null view the layer makes: with the debug layer
+    /// on it says nothing of any, for every format number and dimension a
+    /// title's description may hold, and the device stays.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
+    fn the_host_takes_every_null_view_description() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::core::Interface;
+        // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+            debug.expect("the debug layer").EnableDebugLayer();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let queue: ID3D12InfoQueue = device.cast().expect("the debug layer's messages");
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("a view heap");
+            let at = heap.GetCPUDescriptorHandleForHeapStart();
+            let said = |what: std::fmt::Arguments| {
+                let n = queue.GetNumStoredMessages();
+                assert!(n == 0 && device.GetDeviceRemovedReason().is_ok(), "{what}: {n} messages");
+            };
+            queue.ClearStoredMessages();
+            let shader = |desc: &D3D12_SHADER_RESOURCE_VIEW_DESC| {
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at)
+            };
+            shader(&null_view_desc());
+            shader(&null_buffer_view_desc());
+            said(format_args!("the null views of no description"));
+            for format in (0..=300).chain([u32::MAX]) {
+                for dimension in 0..=12 {
+                    let desc = null_unordered(&unordered(format, dimension));
+                    device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+                    said(format_args!("the null of an unordered view, format {format}, dimension {dimension}"));
+                    if let Some(desc) = null_like_desc(&[format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]) {
+                        shader(&desc);
+                        said(format_args!("the null of a shader view, format {format}, dimension {dimension}"));
+                    }
+                }
+                for (stride, flags) in [(0, 1), (16, 0)] {
+                    let view = View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+                    let desc = null_unordered(&view);
+                    device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+                    said(format_args!("the null of an untyped unordered buffer view, format {format}"));
+                }
             }
         }
     }
