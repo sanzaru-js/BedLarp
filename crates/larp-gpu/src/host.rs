@@ -9785,6 +9785,11 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
+        // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
+        // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
+        // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
+        // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
+        let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -9812,6 +9817,14 @@ impl Host {
                     self.behind_fetch();
                     order
                 });
+                // The compare list in a call of its own (see `check_at`).
+                if let Some(at) = check_at
+                    && at > 0
+                    && !ends.contains(&at)
+                {
+                    ends.push(at);
+                    ends.sort_unstable();
+                }
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
@@ -9880,11 +9893,22 @@ impl Host {
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
                 .map(|(&a, &b)| &lists[a..b])
                 .collect()
+        } else if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
         } else {
             vec![&lists[..]]
         };
+        // The compare list in a call of its own (see `check_at`).
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(at) = check_at
+            && at > 0
+        {
+            vec![&lists[..at], &lists[at..]]
+        } else {
+            vec![&lists[..]]
+        };
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
