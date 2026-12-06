@@ -1414,6 +1414,84 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// A placed view's words with the padding set to 0: the title builds the
+/// descriptions on its stack and hands them over with whatever was there in
+/// the padding, so almost every view was a shape of its own ([`Views::shape`]),
+/// the 4,194,304 shapes filled in about 30 minutes, and every view after that
+/// became a table entry, a table that never shrinks (~150 MB a minute).
+/// Padding, by the host's layouts the words are read in (`host::srv_desc`,
+/// `host::uav_desc` read words 0 to 9; 10 and 11 are the address): the
+/// resource description's word 1 (before the 8-byte alignment) and word 13
+/// (at its end, as `crate::resource::placed_desc_key`); a shader resource
+/// view's word 3 (before its 8-byte union) and, of a buffer view, word 9 (a
+/// texture 2D array view has its `ResourceMinLODClamp` there); an unordered
+/// access view's word 9, which no member of its union reaches (its word 3 is
+/// a buffer's `FirstElement`). `LARP_ZERO_VIEW_PADDING=0` leaves them.
+fn without_padding(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    const BUFFER_VIEW: u32 = 1;
+    if !crate::perf_flags::zero_view_padding() {
+        return (resource, desc);
+    }
+    resource[1] = 0;
+    resource[13] = 0;
+    if unordered {
+        desc[9] = 0;
+    } else {
+        desc[3] = 0;
+        if desc[1] == BUFFER_VIEW {
+            desc[9] = 0;
+        }
+    }
+    (resource, desc)
+}
+
+#[cfg(test)]
+#[test]
+fn placed_views_differing_in_padding_alone_are_one_shape() {
+    const BUFFER_VIEW: u32 = 1;
+    const TEXTURE2D_ARRAY: u32 = 5;
+    let resource = [4, 0, 0x10000, 0, 1024, 0, 1024, 1 << 16 | 1, 28, 1, 0, 0, 0, 0];
+    let junk = |mut r: [u32; 14], mut d: [u32; 16], seed: u32| {
+        (r[1], r[13]) = (0xdead_0000 ^ seed, 0xbeef_0000 ^ seed);
+        (d[3], d[9]) = (0x5a5a_0000 ^ seed, 0xa5a5_0000 ^ seed);
+        (r, d)
+    };
+    let shape = |unordered: bool, (r, d): ([u32; 14], [u32; 16])| {
+        let (r, d) = without_padding(unordered, r, d);
+        shape_of(unordered, &r, &d)
+    };
+    // A buffer shader resource view: words 3 and 9 are padding.
+    let mut buffer = [0u32; 16];
+    (buffer[0], buffer[1], buffer[2], buffer[6], buffer[7]) = (0, BUFFER_VIEW, 0x1688, 256, 16);
+    (buffer[10], buffer[11]) = (0x2000_0000, 0x1);
+    let (a, b) = (shape(false, junk(resource, buffer, 1)), shape(false, junk(resource, buffer, 2)));
+    assert!(a == b, "padding alone makes no new shape");
+    assert_eq!(a.0 .2[3], 0);
+    assert_eq!(a.0 .2[9], 0);
+    assert_eq!(a.1, 0x1_2000_0000, "the address is kept");
+    // A texture 2D array view keeps word 9, its ResourceMinLODClamp.
+    let mut array = [0u32; 16];
+    (array[0], array[1], array[5], array[7], array[9]) = (28, TEXTURE2D_ARRAY, 1, 6, 2.0f32.to_bits());
+    let (r, d) = junk(resource, array, 3);
+    let (_, kept) = without_padding(false, r, d);
+    assert_eq!(kept[9], d[9], "a texture 2D array view's word 9 is its own");
+    assert_eq!(kept[3], 0);
+    // An unordered access view: word 3 is a buffer's FirstElement, kept;
+    // word 9 is padding.
+    let mut uav = [0u32; 16];
+    (uav[1], uav[2], uav[3], uav[4]) = (BUFFER_VIEW, 7, 1, 64);
+    let (r, mut d) = junk(resource, uav, 4);
+    d[3] = 1;
+    let (kept_r, kept) = without_padding(true, r, d);
+    assert_eq!((kept[3], kept[9], kept_r[1], kept_r[13]), (1, 0, 0, 0));
+    let uav_junk = |seed: u32| {
+        let (r, mut d) = junk(resource, uav, seed);
+        d[3] = 1;
+        (r, d)
+    };
+    assert!(shape(true, uav_junk(5)) == shape(true, uav_junk(6)), "padding alone makes no new shape");
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1425,6 +1503,7 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(false, resource, desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -1513,6 +1592,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(true, resource, desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
