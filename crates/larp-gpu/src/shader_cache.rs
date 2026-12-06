@@ -61,8 +61,10 @@ pub(crate) fn counts() -> (u64, u64) {
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// (`larp_shader::SOURCES`, their code without comments, doc comments and
+/// tests: the rules by hash are not among them, each program's key takes
+/// its own, [`cached`]), of this file's code likewise (the entries'
+/// encoding, `LARP_SHADER_CACHE_SOURCE` from `build.rs`), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
@@ -77,10 +79,7 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            // A checkout with CRLF line ends builds the same code; it must get the same
-            // key. Sources without '\r' hash exactly as before.
-            let source = lf_line_ends(source);
+        for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -164,15 +163,6 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
     }
 }
 
-/// `source` with every CRLF made LF, borrowed when it has none: the cache key must not
-/// depend on how the checkout stored line ends.
-fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
-    if source.contains("\r\n") {
-        std::borrow::Cow::Owned(source.replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(source)
-    }
-}
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
@@ -502,16 +492,4 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::lf_line_ends;
-
-    #[test]
-    fn crlf_sources_hash_like_lf_ones() {
-        assert_eq!(lf_line_ends("a\r\nb\r\n"), "a\nb\n");
-        assert!(matches!(lf_line_ends("a\nb\n"), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(lf_line_ends("a\rb"), "a\rb");
-    }
 }
