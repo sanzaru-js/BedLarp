@@ -901,7 +901,7 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_block_value;
+    use super::*;
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {

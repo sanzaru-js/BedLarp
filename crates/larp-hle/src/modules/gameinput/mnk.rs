@@ -339,6 +339,8 @@ fn parse(file: &str) -> Result<Bindings, String> {
         buttons: Vec::new(),
         axes: Default::default(),
     };
+    // A byte-order mark (Notepad, PowerShell 5's `Set-Content -Encoding utf8`) is no binding.
+    let file = file.strip_prefix('\u{feff}').unwrap_or(file);
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -879,6 +881,14 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bindings_with_a_byte_order_mark_are_read() {
+        let with = format!("\u{feff}{DEFAULT_BINDINGS}");
+        let a = parse(&with).expect("read with a byte-order mark");
+        let b = parse(DEFAULT_BINDINGS).expect("the defaults");
+        assert_eq!(a.buttons.len(), b.buttons.len());
+    }
 
     fn held(vks: &[u8]) -> Vec<KeyState> {
         vks.iter()
