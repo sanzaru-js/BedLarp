@@ -663,6 +663,12 @@ mod sampler {
                 _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };
             rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg, fg_tone));
+            // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
+            match crate::antilag::status() {
+                Some((true, paced)) => rows.push(line("ANTI-LAG 2", format!("ON ({paced})"), Tone::Value)),
+                Some((false, _)) => rows.push(line("ANTI-LAG 2", "PAUSED (frame gen)", Tone::Dim)),
+                None => rows.push(line("ANTI-LAG 2", "OFF", Tone::Dim)),
+            }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
