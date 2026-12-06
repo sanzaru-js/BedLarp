@@ -49,12 +49,6 @@ pub(crate) fn free_idle_tables() -> bool {
 }
 
 #[inline]
-pub(crate) fn zero_view_padding() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_ZERO_VIEW_PADDING", "placed views' padding words set to 0 (one shape per view)")
-}
-
-#[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
