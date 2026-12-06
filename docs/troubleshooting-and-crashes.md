@@ -29,6 +29,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - **Removed a few seconds after entering the world, every run (`0x887A0006`):** from v1.1.8-amd the AMD build translates the pixel shaders that triggered this in another form by default (`LARP_NO_LIVE_QUADS`, #353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`. If that line is missing on an AMD card, the wrong build is running (the Stable `larp.exe` does not do this). The first start after updating translates the shaders and recompiles most pipelines once.
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:

@@ -1916,6 +1916,12 @@ fn create() -> windows::core::Result<Host> {
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RDNA 2 (no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
             );
         }
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
