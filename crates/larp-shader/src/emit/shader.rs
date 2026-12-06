@@ -1112,6 +1112,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if kind == 0 && super::lower::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();

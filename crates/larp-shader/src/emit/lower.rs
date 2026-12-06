@@ -2121,6 +2121,18 @@ pub fn heap_first_lane() -> bool {
     }
 }
 
+/// Whether a pixel program's `dx.op.discard; ret void` exits are made one exit
+/// (`Module::unify_pixel_discards`, as DXC's `UnifyFunctionExitNodes` leaves them).
+/// `LARP_DEFER_DISCARDS=1` turns it on, `0` or unset leaves it off.
+///
+/// Why: a report of 0x887A0006 on RX 6000 (larp-amd pull request 61) traces the
+/// page faults to AMD's Windows compiler reviving killed quads in pixel programs with
+/// more than one discard exit ahead of whole-quad sampling. An alternative to
+/// `LARP_NO_LIVE_QUADS`, whose form makes the driver's compiler very slow on AMD.
+pub fn defer_pixel_discards() -> bool {
+    matches!(std::env::var("LARP_DEFER_DISCARDS").ok().as_deref().map(str::trim), Some("1"))
+}
+
 /// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
 /// in [`super::shader::Shader::heap_handle`], by the 16-hex-digit hash the log names them by.
 ///

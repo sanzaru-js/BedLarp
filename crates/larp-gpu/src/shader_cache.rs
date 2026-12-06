@@ -59,6 +59,9 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            // A checkout with CRLF line ends builds the same code; it must get the same
+            // key. Sources without '\r' hash exactly as before.
+            let source = lf_line_ends(source);
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
@@ -106,6 +109,16 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// `source` with every CRLF made LF, borrowed when it has none: the cache key must not
+/// depend on how the checkout stored line ends.
+fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.contains("\r\n") {
+        std::borrow::Cow::Owned(source.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
 }
 
 /// The translation of a console shader container, from the cache when
@@ -433,4 +446,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lf_line_ends;
+
+    #[test]
+    fn crlf_sources_hash_like_lf_ones() {
+        assert_eq!(lf_line_ends("a\r\nb\r\n"), "a\nb\n");
+        assert!(matches!(lf_line_ends("a\nb\n"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(lf_line_ends("a\rb"), "a\rb");
+    }
 }

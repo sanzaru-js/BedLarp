@@ -789,6 +789,54 @@ mod tests {
         assert_eq!(changed, programs, "a program is the same in both forms");
     }
 
+    /// Which of the pixel programs named in device-removed reports are in the live-quads form,
+    /// and the DXIL size of both forms. Prints only; for picking `LARP_NO_LIVE_QUADS`' default.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn crash_programs_in_the_live_quads_form() {
+        use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let named = ["c10e7d95d8266d2a", "43fc2af1f70920f1", "a686a374bbf863c1", "59b1ba494f18c894"];
+        let [mut form, mut bytes_live, mut bytes_left] = [0usize; 3];
+        for (short, (_, container, _)) in &stored.0 {
+            let watched = named.contains(&short.as_str());
+            let kills = live_quad_kills(container);
+            if kills == 0 {
+                if watched {
+                    println!("{short}: no kill in the live-quads form");
+                }
+                continue;
+            }
+            let Ok(live) = translate(container) else { continue };
+            let [quads, all] = live_quads_lowered();
+            if quads + all == 0 {
+                if watched {
+                    println!("{short}: {kills} kills, but it translated in the other form already");
+                }
+                continue;
+            }
+            form += 1;
+            let Ok(left) = translate_leaving_at_kills(container) else { continue };
+            bytes_live += live.dxil.len();
+            bytes_left += left.dxil.len();
+            if watched {
+                println!(
+                    "{short}: {kills} kills ({quads} ask their quad, {all} have every lane go on), dxil {} -> {} bytes",
+                    live.dxil.len(),
+                    left.dxil.len()
+                );
+            }
+        }
+        for short in named {
+            if !stored.0.contains_key(short) {
+                println!("{short}: not in this cache");
+            }
+        }
+        println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
+    }
+
     #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {

@@ -1938,6 +1938,11 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
             );
         }
+        if larp_shader::emit::defer_pixel_discards() {
+            tracing::info!(
+                "shader translation: a pixel program's discard exits are made one exit (LARP_DEFER_DISCARDS)"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
