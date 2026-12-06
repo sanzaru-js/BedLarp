@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -62,7 +62,15 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw asked for, a line each
 /// ([`note_drawn`]): the next start keeps them once made (`make::drawn_before`).
+/// A line is the key and the session it was last drawn in (`<key> <session>`);
+/// a line of the first builds has the key alone ([`drawn_list`]).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The most entries the drawn list keeps, the most recently drawn first: each
+/// kept pipeline holds its driver code in memory for the run (some 150 to 200
+/// KB of the host's and 70 KB of the card's each, measured on an RX 7800 XT).
+const DRAWN_CAP: usize = 6000;
+/// Sessions an entry of the drawn list stays without being drawn again.
+const DRAWN_AGE: u32 = 10;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -224,7 +232,9 @@ struct Disk {
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
-    drawn: HashSet<String>,
+    /// The drawn list was written anew this run (its aged and capped
+    /// entries, [`drawn_kept`]); later saves append.
+    drawn_rewritten: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -282,13 +292,15 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             shaders,
             shaders_whole,
             quads: quads(),
-            drawn: drawn(),
+            drawn_rewritten: false,
         }
     });
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
+    // Each pipeline once a run (`note_drawn`), listed already or not: its
+    // line with this session's number keeps it from ageing.
+    let new_drawn = fresh_drawn;
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
@@ -339,14 +351,36 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new_drawn.is_empty() {
-        match append_lines(DRAWN_FILE, &new_drawn) {
+        let (kept, session) = drawn_kept();
+        let lines = |entries: &mut dyn Iterator<Item = (&str, u32)>| {
+            entries.map(|(key, session)| format!("{key} {session}\n")).collect::<String>()
+        };
+        let fresh_lines = lines(&mut new_drawn.iter().map(|key| (key.as_str(), *session)));
+        // The run's first write puts the aged and capped list in place of
+        // the file (whole, then renamed over it), and this session's lines
+        // behind it; later writes append.
+        let written = if disk.drawn_rewritten {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(DRAWN_FILE))
+                .and_then(|mut f| f.write_all(fresh_lines.as_bytes()))
+        } else {
+            let mut text = lines(&mut kept.iter().map(|(key, session)| (key.as_str(), *session)));
+            text.push_str(&fresh_lines);
+            let whole = dir.join(format!("{DRAWN_FILE}.new"));
+            std::fs::write(&whole, text).and_then(|()| std::fs::rename(&whole, dir.join(DRAWN_FILE)))
+        };
+        match written {
             Ok(()) => {
                 tracing::info!(
                     new = new_drawn.len(),
-                    listed = disk.drawn.len() + new_drawn.len(),
+                    kept_from_earlier_sessions = kept.len(),
+                    session,
+                    rewritten = !disk.drawn_rewritten,
                     "pipelines: the ones draws asked for are listed for the next start (LARP_KEEP_DRAWN)"
                 );
-                disk.drawn.extend(new_drawn);
+                disk.drawn_rewritten = true;
             }
             Err(e) => {
                 put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
@@ -402,12 +436,58 @@ pub(crate) fn quads() -> HashSet<String> {
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
-/// The keys of the graphics pipelines a draw of some run asked for
-/// ([`DRAWN_FILE`]).
-pub(crate) fn drawn() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+/// The keys of the graphics pipelines a draw of an earlier run asked for
+/// and the list keeps ([`drawn_kept`]), and this session's number.
+pub(crate) fn drawn() -> (HashSet<String>, u32) {
+    let (kept, session) = drawn_kept();
+    (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
+}
+
+/// The drawn list as this run reads it once ([`drawn_list`] of
+/// [`DRAWN_FILE`]): what it keeps, and this session's number. The run's
+/// first save writes it back so ([`save`]).
+fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
+    static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        let text = super::blobs::dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
+            .unwrap_or_default();
+        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+    })
+}
+
+/// Reads the drawn list's `text`: each key with the last session it was
+/// drawn in (the highest of its lines), this session's number (one above
+/// the highest in the text), the entries drawn in the last `age` sessions,
+/// and of those the `cap` most recently drawn (of one session, the later
+/// lines). A line without a number (of the first builds) counts as this
+/// session's; a line a kill cut short is a key no pipeline has, kept until
+/// it ages.
+fn drawn_list(text: &str, cap: usize, age: u32) -> (Vec<(String, u32)>, u32) {
+    let lines: Vec<(&str, Option<u32>)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let key = parts.next()?;
+            Some((key, parts.next().and_then(|n| n.parse::<u32>().ok())))
+        })
+        .collect();
+    let session = lines.iter().filter_map(|&(_, n)| n).max().unwrap_or(0).saturating_add(1);
+    // Each key's last session and its last line.
+    let mut last: HashMap<&str, (u32, usize)> = HashMap::new();
+    for (at, &(key, n)) in lines.iter().enumerate() {
+        let n = n.unwrap_or(session);
+        let entry = last.entry(key).or_insert((n, at));
+        *entry = (entry.0.max(n), at);
+    }
+    let mut kept: Vec<(&str, u32, usize)> = last
+        .into_iter()
+        .filter(|&(_, (n, _))| session - n.min(session) <= age)
+        .map(|(key, (n, at))| (key, n, at))
+        .collect();
+    kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    kept.truncate(cap);
+    (kept.into_iter().map(|(key, n, _)| (key.to_owned(), n)).collect(), session)
 }
 
 /// One creation read back from the file.
@@ -558,6 +638,82 @@ pub(crate) fn list() -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keys(list: &[(String, u32)]) -> Vec<&str> {
+        list.iter().map(|(key, _)| key.as_str()).collect()
+    }
+
+    #[test]
+    fn drawn_list_reads_lines_of_the_first_builds_as_this_session() {
+        // The first builds wrote the key alone; blank lines and a line a
+        // kill cut short (a key without its number) read as keys.
+        let (kept, session) = drawn_list("aaa\n\nbbb\nccc\n", DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 1);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.iter().all(|&(_, n)| n == 1));
+        // Mixed: unnumbered lines count as the session after the highest.
+        let (kept, session) = drawn_list("aaa 3\nbbb\nccc 2 \n  ddd   1\neee x\n", DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 4);
+        let get = |k: &str| kept.iter().find(|(key, _)| key == k).map(|&(_, n)| n);
+        assert_eq!(get("aaa"), Some(3));
+        assert_eq!(get("bbb"), Some(4));
+        assert_eq!(get("ccc"), Some(2));
+        assert_eq!(get("ddd"), Some(1));
+        assert_eq!(get("eee"), Some(4));
+        assert_eq!(drawn_list("", DRAWN_CAP, DRAWN_AGE), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn drawn_list_keeps_a_key_by_its_last_session() {
+        let (kept, session) = drawn_list("aaa 1\nbbb 2\naaa 5\nbbb 1\n", DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session, 6);
+        assert_eq!(kept, vec![("aaa".to_owned(), 5), ("bbb".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn drawn_list_drops_entries_not_drawn_for_more_than_its_age() {
+        // Session 13: drawn in 3 (10 sessions ago) stays, in 2 (11 ago) goes.
+        let text = "old 2\nedge 3\nnew 12\n";
+        let (kept, session) = drawn_list(text, DRAWN_CAP, 10);
+        assert_eq!(session, 13);
+        assert_eq!(keys(&kept), ["new", "edge"]);
+        // Drawn again since: its later line keeps it.
+        let (kept, _) = drawn_list("old 2\nnew 12\nold 11\n", DRAWN_CAP, 10);
+        assert_eq!(keys(&kept), ["new", "old"]);
+    }
+
+    #[test]
+    fn drawn_list_caps_at_the_most_recently_drawn() {
+        let mut text = String::new();
+        for i in 0..10 {
+            text.push_str(&format!("s1-{i} 1\n"));
+        }
+        for i in 0..10 {
+            text.push_str(&format!("s2-{i} 2\n"));
+        }
+        let (kept, session) = drawn_list(&text, 15, DRAWN_AGE);
+        assert_eq!(session, 3);
+        assert_eq!(kept.len(), 15);
+        // All of session 2, then session 1's later lines.
+        assert!(kept[..10].iter().all(|(key, n)| key.starts_with("s2-") && *n == 2));
+        assert_eq!(keys(&kept[10..]), ["s1-9", "s1-8", "s1-7", "s1-6", "s1-5"]);
+        // The real cap, and a list written back reads the same.
+        let mut many = String::new();
+        for i in 0..(DRAWN_CAP + 500) {
+            many.push_str(&format!("k{i} {}\n", 1 + i / 1000));
+        }
+        let (kept, session) = drawn_list(&many, DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(kept.len(), DRAWN_CAP);
+        assert_eq!(session, 8);
+        let written: String = kept.iter().map(|(key, n)| format!("{key} {n}\n")).collect();
+        let (again, session_again) = drawn_list(&written, DRAWN_CAP, DRAWN_AGE);
+        assert_eq!(session_again, session);
+        let mut a = kept.clone();
+        let mut b = again;
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {

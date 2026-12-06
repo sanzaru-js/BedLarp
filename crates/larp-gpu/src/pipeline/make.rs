@@ -339,8 +339,12 @@ fn drawn_before(key: &str) -> bool {
             if !keep_drawn() {
                 return HashSet::new();
             }
-            let drawn = super::created::drawn();
-            tracing::info!(count = drawn.len(), "pipelines: those draws of earlier runs asked for are kept once made");
+            let (drawn, session) = super::created::drawn();
+            tracing::info!(
+                count = drawn.len(),
+                session,
+                "pipelines: those draws of earlier runs asked for are kept once made"
+            );
             drawn
         })
         .contains(key)
