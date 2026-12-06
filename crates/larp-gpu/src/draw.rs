@@ -415,7 +415,8 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -895,6 +896,9 @@ impl State {
 struct Built {
     /// It holds a list.
     made: bool,
+    /// A persistent table's: the list resets since a bind last built it
+    /// ([`reset_persistent`]).
+    idle: u8,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -948,6 +952,62 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+}
+
+/// List resets after which a persistent table's list that no bind built
+/// since is let go ([`reset_persistent`]): about half a second.
+const IDLE_RESETS: u8 = 16;
+
+/// At a list reset: every persistent table's list stops standing (a bind
+/// builds it anew), and with `free` (`LARP_FREE_IDLE_TABLES`, on by
+/// default) one that no bind built for [`IDLE_RESETS`] resets is let go,
+/// its room freed. A list keeps one for every persistent table it ever
+/// bound otherwise: some 600 lists by some 120 tables, more with every new
+/// area. A bind after that builds it from nothing, as after every reset.
+fn reset_persistent(persistent: &mut [Box<Built>], free: bool) {
+    for b in persistent.iter_mut() {
+        b.made = false;
+        if !free {
+            continue;
+        }
+        if b.idle < IDLE_RESETS {
+            b.idle += 1;
+        } else if b.words.capacity() != 0 {
+            **b = Built::default();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_persistent_list_no_bind_built_for_its_idle_resets_is_let_go() {
+    let built = |b: &mut Built| {
+        b.words.resize(8, 0);
+        (b.made, b.idle) = (true, 0);
+    };
+    let mut lists: Vec<Box<Built>> = vec![Box::default(), Box::default()];
+    lists.iter_mut().for_each(|b| built(b));
+    for _ in 0..IDLE_RESETS {
+        reset_persistent(&mut lists, true);
+        // The second is bound (built) after every reset, the first never.
+        built(&mut lists[1]);
+    }
+    assert!(!lists[0].made && lists[0].idle == IDLE_RESETS && lists[0].words.capacity() != 0, "kept up to its idle resets");
+    reset_persistent(&mut lists, true);
+    assert!(lists[0].words.capacity() == 0 && lists[0].idle == 0, "let go one reset later");
+    assert!(lists[1].words.len() == 8 && lists[1].idle == 1, "the one bound since is kept");
+    // Let go, it stays so (and is not made anew) until a bind builds it.
+    for _ in 0..3 * u32::from(IDLE_RESETS) {
+        reset_persistent(&mut lists[..1], true);
+    }
+    assert!(lists[0].words.capacity() == 0 && lists[0].idle == IDLE_RESETS);
+    // Off (LARP_FREE_IDLE_TABLES=0): nothing is let go, as before.
+    let mut kept: Vec<Box<Built>> = vec![Box::default()];
+    built(&mut kept[0]);
+    for _ in 0..3 * u32::from(IDLE_RESETS) {
+        reset_persistent(&mut kept, false);
+    }
+    assert!(!kept[0].made && kept[0].words.len() == 8 && kept[0].idle == 0);
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2105,7 +2165,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -2113,7 +2173,7 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with their vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        persistent.iter_mut().for_each(|b| b.made = false);
+        reset_persistent(persistent, crate::perf_flags::free_idle_tables());
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -2309,6 +2369,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -3376,11 +3437,26 @@ impl State {
         }
     }
 
+    /// `LARP_FAST_HEAP_TABLES=0` disables the early `(list.id(), heaps)` cache
+    /// check in `heap_buffers` and `view_shifts` (default: on).
+    #[inline]
+    fn fast_heap_tables() -> bool {
+        crate::perf_flags::fast_heap_tables()
+    }
+
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if Self::fast_heap_tables()
+            && self.heap_tables[1].0 == id
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3389,7 +3465,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -3416,6 +3492,14 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if Self::fast_heap_tables()
+            && self.heap_tables[0].0 == id
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3424,7 +3508,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
@@ -5303,6 +5387,7 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            built.idle = 0;
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
