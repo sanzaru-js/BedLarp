@@ -1401,9 +1401,114 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device
+/// (page fault, 0x887A0006): every GPU crash record with breadcrumbs from an
+/// RX 9000 card that stopped at one of two programs stopped at this one or at
+/// [`AMD_MESH_ASKED`] (larp-amd #65 on an RX 9060 XT, play logs 18 and 20 at the
+/// gun shop; wizardslop #10, the zoom-in at the bachelor party). Left out by
+/// default on an RX 9000 card ([`amd_leave_out`]).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// The other mesh program such records stopped at (larp-amd #68 on an RX 9070 XT,
+/// play log 17). Fewer reports: left out only when `LARP_AMD_LEAVE_OUT` names it.
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// Whether an AMD card's PCI device id is an RX 9000 card (RDNA 4: Navi 48
+/// 0x7550, Navi 44 0x7590), by the id and not by its driver.
+fn amd_rx9000(device_id: u32) -> bool {
+    device_id & 0xff00 == 0x7500
+}
+
+/// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
+/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off`
+/// (or `0`, `none`), none; else a list of `default`, `on` (or `1`: that
+/// program on any AMD card, an RX 7000 too) and 16-digit hashes, as
+/// `default,4cc64e0e379e2541`. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for this host: none on a card that is not AMD's.
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        match ids {
+            Some((0x1002, device)) => {
+                amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device))
+            }
+            _ => Vec::new(),
+        }
+    })
+}
+
+/// Why [`amd_leave_out`] leaves `hash` out, for the log.
+fn amd_leave_out_why(hash: &str) -> &'static str {
+    match hash {
+        AMD_MESH_RX9000 => {
+            "AMD RX 9000: the driver loses the device at this mesh program's dispatch (LARP_AMD_LEAVE_OUT=off draws it)"
+        }
+        AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
+        _ => "AMD: named in LARP_AMD_LEAVE_OUT",
+    }
+}
+
+/// Says once, at the first pipeline the host makes (at the start), which
+/// programs' pipelines this run leaves out and why.
+fn say_left_out() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let mut out: Vec<String> = Vec::new();
+        for h in leave_out() {
+            out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
+        }
+        for h in amd_leave_out() {
+            if !leave_out().contains(h) {
+                out.push(format!("{h} ({})", amd_leave_out_why(h)));
+            }
+        }
+        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
+        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+            out.push(format!(
+                "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
+            ));
+        }
+        if out.is_empty() {
+            tracing::info!("pipelines left out: none");
+        } else {
+            tracing::info!(
+                count = out.len(),
+                "pipelines left out (their draws and dispatches are skipped): {}",
+                out.join("; ")
+            );
+        }
+    });
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    say_left_out();
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
+    }
+    if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
+        return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
@@ -1425,5 +1530,41 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn rx9000_by_device_id() {
+        assert!(amd_rx9000(0x7550)); // RX 9070 XT, 9070 (Navi 48)
+        assert!(amd_rx9000(0x7590)); // RX 9060 XT (Navi 44)
+        assert!(!amd_rx9000(0x744c)); // RX 7900 XTX (Navi 31)
+        assert!(!amd_rx9000(0x747e)); // RX 7800 XT (Navi 32)
+        assert!(!amd_rx9000(0x73df)); // RX 6700 XT (Navi 22)
+        assert!(!amd_rx9000(0x73bf)); // RX 6800 XT (Navi 21)
+    }
+
+    #[test]
+    fn amd_leave_out_defaults_and_switch() {
+        let rx9000 = |v: Option<&str>| amd_leave_out_list(v, true);
+        let other = |v: Option<&str>| amd_leave_out_list(v, false);
+        // Unset or default: the RX 9000 program on an RX 9000 card, none elsewhere.
+        assert_eq!(rx9000(None), vec![AMD_MESH_RX9000]);
+        assert_eq!(rx9000(Some("")), vec![AMD_MESH_RX9000]);
+        assert_eq!(rx9000(Some("default")), vec![AMD_MESH_RX9000]);
+        assert!(other(None).is_empty());
+        assert!(other(Some("default")).is_empty());
+        // off draws it.
+        assert!(rx9000(Some("off")).is_empty());
+        assert!(rx9000(Some(" 0 ")).is_empty());
+        assert!(rx9000(Some("None")).is_empty());
+        // on: the program on any AMD card (an RX 7000 tester).
+        assert_eq!(other(Some("on")), vec![AMD_MESH_RX9000]);
+        assert_eq!(other(Some("1")), vec![AMD_MESH_RX9000]);
+        // The second program only when named, added to the default or alone.
+        assert_eq!(rx9000(Some("default,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
+        assert_eq!(other(Some("default,4CC64E0E379E2541")), vec![AMD_MESH_ASKED]);
+        assert_eq!(rx9000(Some("4cc64e0e379e2541")), vec![AMD_MESH_ASKED]);
+        assert_eq!(other(Some("on,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
+        // Duplicates once; words and short hashes not understood are passed over.
+        assert_eq!(rx9000(Some("default,on,06a8af4c912176a2,xyz,1234")), vec![AMD_MESH_RX9000]);
     }
 }

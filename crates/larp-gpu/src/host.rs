@@ -13663,6 +13663,14 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// The host adapter's PCI vendor and device id, if the adapter can say.
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| (d.VendorId, d.DeviceId))
+    }
+
     /// The host adapter's name as the driver gives it (for the performance
     /// panel); empty if the adapter cannot say.
     pub(crate) fn adapter_name(&self) -> String {
