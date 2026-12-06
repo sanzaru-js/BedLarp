@@ -724,7 +724,7 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
         match desc[1] {
             1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
             2 => 7,  // Texture1D
-            3 => 8,  // Texture1DArray
+            3 => 9,  // Texture1DArray
             4 => 8,  // Texture2D
             5 => 10, // Texture2DArray
             6 => 4,  // Texture2DMS
@@ -1782,3 +1782,73 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_placed_desc, shape_of};
+
+    #[test]
+    fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
+        let mut a = [0xDEAD_BEEF; 16];
+        a[0] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        a[1] = 3; // D3D12_SRV_DIMENSION_TEXTURE1DARRAY
+        a[2] = 0x1688; // Shader4ComponentMapping
+        a[3] = 0xCAFE_BABE; // alignment padding (must be zeroed)
+        a[4] = 0; // MostDetailedMip
+        a[5] = 4; // MipLevels
+        a[6] = 1; // FirstArraySlice
+        a[7] = 2; // ArraySize
+        a[8] = 2.0f32.to_bits(); // ResourceMinLODClamp (must survive)
+        a[9] = 0xBAAD_F00D; // union tail padding (must be zeroed)
+        a[10] = 0x1111_2222; // placed address lo
+        a[11] = 0x0000_0001; // placed address hi
+        // a[12..16] stay 0xDEAD_BEEF (console trailing fields, must be zeroed)
+
+        let norm_a = normalize_placed_desc(false, &a);
+        assert_eq!(norm_a[3], 0, "SRV alignment padding word 3 must be zeroed");
+        assert_eq!(
+            norm_a[8],
+            2.0f32.to_bits(),
+            "Texture1DArray SRV ResourceMinLODClamp (word 8) must be preserved"
+        );
+        assert_eq!(norm_a[9], 0, "SRV union tail word 9 must be zeroed");
+        assert_eq!(norm_a[10], a[10]);
+        assert_eq!(norm_a[11], a[11]);
+        assert_eq!(&norm_a[12..], &[0, 0, 0, 0], "console trailing words 12..16 must be zeroed");
+
+        let mut b = a;
+        b[8] = 3.0f32.to_bits();
+        let resource = [0u32; 14];
+        assert_ne!(
+            shape_of(false, &resource, &a).0,
+            shape_of(false, &resource, &b).0,
+            "Texture1DArray SRVs with different ResourceMinLODClamp must produce distinct Shape keys"
+        );
+
+        let mut a_dirty = a;
+        a_dirty[3] = 0x1234_5678;
+        a_dirty[9] = 0x8765_4321;
+        a_dirty[12] = 0xAAAA_BBBB;
+        assert_eq!(
+            shape_of(false, &resource, &a).0,
+            shape_of(false, &resource, &a_dirty).0,
+            "identical Texture1DArray SRVs with different padding/tail garbage must produce the same Shape key"
+        );
+
+        // UAV Texture1DArray uses 5 words (0..5); words 5..10 remain zeroed.
+        let mut uav = [0xDEAD_BEEF; 16];
+        uav[0] = 28;
+        uav[1] = 3; // D3D12_UAV_DIMENSION_TEXTURE1DARRAY
+        uav[2] = 0; // MipSlice
+        uav[3] = 1; // FirstArraySlice
+        uav[4] = 2; // ArraySize
+        uav[10] = 0x3333_4444;
+        uav[11] = 0x0000_0002;
+        let norm_uav = normalize_placed_desc(true, &uav);
+        assert_eq!(&norm_uav[..5], &uav[..5]);
+        assert_eq!(&norm_uav[5..10], &[0; 5]);
+        assert_eq!(norm_uav[10], uav[10]);
+        assert_eq!(norm_uav[11], uav[11]);
+        assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
