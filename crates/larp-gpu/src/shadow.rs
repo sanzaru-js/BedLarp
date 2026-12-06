@@ -4763,20 +4763,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        // An ask without a length reads on to the window's end: it may
-        // reach a buffer taken since the window was made, or one a sized
-        // ask that made the window kept clear of.
-        if unsized_ask {
-            let (at, bytes) = window_reach(address, end, start + len, true);
-            if crate::regions::touches_taken(at as usize, bytes as usize) {
-                crate::regions::ask_reaches_taken(
-                    address as usize,
-                    bytes as usize,
-                    start as usize,
-                    len as usize,
-                    std::panic::Location::caller(),
-                );
-            }
+        // Every ask is checked here as when a window is made: a buffer
+        // taken since the window was made may lie in its reach (an ask
+        // without a length reads on to the window's end; a sized ask may
+        // start below the buffer and run into it).
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
         }
         note(shadow);
         return Some(shadow.clone());
@@ -5045,6 +5044,23 @@ mod window_reach_tests {
         // An unsized ask below the buffer reads on into it; one above does not.
         assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
         assert!(!reaches_taken(view, view + 1, window_end, true));
+        assert!(untake(taken as usize));
+    }
+
+    /// A sized ask through a window made before a buffer in it was taken,
+    /// starting below the buffer and running into it, reaches it: a
+    /// reused window checks it as a new one does.
+    #[test]
+    fn a_sized_ask_into_a_buffer_taken_later_reaches_it() {
+        const BASE: u64 = 0x7e00_0100_0000;
+        let window_end = BASE + 0x40_0000;
+        let ask = BASE + 0x1000;
+        assert!(!reaches_taken(ask, ask + 0x200, window_end, false));
+        let taken = ask + 0x100;
+        assert!(take(taken as usize, 0x100));
+        assert!(reaches_taken(ask, ask + 0x200, window_end, false));
+        // One that ends below the buffer does not.
+        assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
         assert!(untake(taken as usize));
     }
 }
