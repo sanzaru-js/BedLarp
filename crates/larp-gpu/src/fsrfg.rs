@@ -92,10 +92,17 @@ fn pinned_version() -> Option<(u64, String)> {
     static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
     PINNED
         .get_or_init(|| {
-            let asked = std::env::var("LARP_FSR_FG_VERSION").ok()?.trim().to_owned();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                return None;
-            }
+            let asked = std::env::var("LARP_FSR_FG_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
+            let asked = if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+                // Under AMD's swap chain, which takes 3.1 unless asked ([`wrap`]), the frame
+                // generation of the same line: 4.0 on an RX 9070 XT took the card down there.
+                if !proxy_asked() {
+                    return None;
+                }
+                "3.1".to_owned()
+            } else {
+                asked
+            };
             let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
             let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
             match &found {
@@ -280,7 +287,9 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let pick = match &wanted {
         Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
-        None => offered.iter().find(|(_, name)| name.starts_with('4')),
+        // 3.1 unless asked: on an RX 9070 XT the 4.0 swap chain took the card down as its frame
+        // generation context was made (a player's log, 4.5); 3.1.7 is the one tested.
+        None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),

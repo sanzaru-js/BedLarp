@@ -338,6 +338,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "native" => Some("menu.choice.native"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
@@ -901,7 +902,7 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_block_value;
+    use super::*;
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
