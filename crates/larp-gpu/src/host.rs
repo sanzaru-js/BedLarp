@@ -11392,6 +11392,11 @@ impl HostList {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
     /// Whether this is the list's first sight of `id` since its reset: the
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
