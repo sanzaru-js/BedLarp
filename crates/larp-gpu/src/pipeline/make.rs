@@ -489,6 +489,24 @@ static WORKER_RAISED: [AtomicBool; 32] = [const { AtomicBool::new(false) }; 32];
 /// Workers raised for a title thread that waited ([`raise_maker`]).
 static RAISED: AtomicU64 = AtomicU64::new(0);
 
+/// The first draw starts waiting for a pipeline (`super::boost`,
+/// `LARP_COMPILE_BOOST`): every worker is raised to normal, whatever it
+/// makes now; each sets its own priority again before its next pipeline
+/// ([`WORKER_RAISED`]), normal still while a draw waits.
+pub(super) fn raise_workers() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    for (thread, raised) in WORKER_THREADS.iter().zip(&WORKER_RAISED) {
+        let handle = thread.load(Ordering::Relaxed);
+        if handle == 0 {
+            continue;
+        }
+        // SAFETY: as in `raise_maker`.
+        let _ = unsafe { SetThreadPriority(HANDLE(handle as *mut _), THREAD_PRIORITY_NORMAL) };
+        raised.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A draw or dispatch asks for `p`, not made yet: a worker that makes it at
 /// the lowest priority (one of the rest after a `drawn` hold, taken before
 /// anything asked) is raised to normal, the title thread's own, so the
@@ -750,6 +768,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _boost = super::boost::waiting_for_pipeline();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -1097,6 +1116,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    let _boost = super::boost::waiting_for_pipeline();
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1683,7 +1703,7 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
         .spawn(move || {
             use windows::Win32::System::Threading::{
                 GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_SET_LIMITED_INFORMATION,
             };
             // Below the title's own threads (loading, recording).
             // SAFETY: a plain call on our own thread.
@@ -1705,7 +1725,7 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
             // Lower still for the rest after a `drawn` hold, beside
             // the title's world ([`hold_drawn`]); `None` once a title
             // thread raised it ([`WORKER_RAISED`]).
-            let mut lowest = Some(false);
+            let mut lowest = Some(THREAD_PRIORITY_BELOW_NORMAL);
             loop {
                 let asked = Instant::now();
                 let Some((p, of_rest)) = next(i, workers) else {
@@ -1717,9 +1737,10 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
                 if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                     lowest = None;
                 }
-                if lowest != Some(low) {
-                    lowest = Some(low);
-                    let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                // (Normal while a draw waits for a pipeline, `super::boost`.)
+                let priority = super::boost::priority(super::boost::boosted(), low);
+                if lowest != Some(priority) {
+                    lowest = Some(priority);
                     // SAFETY: as above.
                     unsafe {
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
