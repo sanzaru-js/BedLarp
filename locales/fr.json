@@ -61,6 +61,7 @@
     "perf.title_own": "celui du jeu",
     "perf.unnamed_vram": "hors pool",
     "perf.upscaler": "upscaler",
+    "perf.version": "version",
     "pool.alias_pool": "pool alias",
     "pool.bind": "tables de liaison",
     "pool.copies": "copies mémoire",

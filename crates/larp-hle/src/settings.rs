@@ -701,10 +701,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 let (w, h) = size_of(v);
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
-                // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
+                // When rendering 16:9 below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable
                 // the title's legacy 4K UI layout flag (+0x638) and size (+0x63C/+0x640) so
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
-                if (w, h) != (3840, 2160) {
+                // For non-16:9 ultrawide outputs (e.g. 3440x1440), keep the single-plane UI so
+                // the ultrawide UI-root scaling patches preserve native 21:9 HUD proportions.
+                let is_non_16_9 = h > 0 && ((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() > 0.02;
+                if (w, h) != (3840, 2160) && !is_non_16_9 {
                     write(block, 0x638, Kind::Bool, 1.0);
                     write(block, 0x63C, Kind::U32, 3840.0);
                     write(block, 0x640, Kind::U32, 2160.0);

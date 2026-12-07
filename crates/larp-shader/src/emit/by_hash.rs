@@ -197,9 +197,10 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
-    /// values and why each half-wave's own would be wrong.
+    /// wave and gives the wave-wide values itself: no group barrier and no group memory of its
+    /// own but the dword the host waves count themselves with (the program's own group memory
+    /// and barriers stay as they are). The entry's comment names the wave-wide values and why
+    /// each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The

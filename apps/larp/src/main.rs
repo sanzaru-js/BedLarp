@@ -19,6 +19,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod ultrawide;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -29,7 +30,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "larp",
-    version,
+    version = option_env!("LARP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {

@@ -61,6 +61,7 @@
     "perf.title_own": "游戏自带",
     "perf.unnamed_vram": "未归属显存",
     "perf.upscaler": "超分辨率",
+    "perf.version": "版本",
     "pool.alias_pool": "别名池/共享",
     "pool.bind": "绑定暂存/表",
     "pool.copies": "游戏内存拷贝",

@@ -125,6 +125,12 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if blake3_hex != RETAIL_BUILD {
         return;
     }
+    // Non-16:9 ultrawide output (e.g. 3440x1440): apply Hor+ display mode,
+    // aspect ratio, pool-check, UI-root scaling, and pause-map cursor patches.
+    if crate::ultrawide::is_non_16_9(w, h) {
+        crate::ultrawide::apply(base, series_s, (w, h));
+        return;
+    }
     // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
         return;
