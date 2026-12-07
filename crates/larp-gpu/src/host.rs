@@ -9930,7 +9930,7 @@ impl Host {
                 if title {
                     crate::queues::title_list(empty);
                 }
-                if empty && crate::queues::fewer_lists() {
+                if empty && crate::queues::fewer_lists_on(queue) {
                     // Not run: what it leaves (its bottom-of-pipe writes)
                     // counts from its group's signal as before, the group
                     // being sent even with no list of its own

@@ -132,10 +132,29 @@ pub(crate) fn async_compute() -> bool {
 pub(crate) fn fewer_lists() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_FEWER_LISTS").is_some_and(|v| v == "1");
-        tracing::info!(on, "host lists: the title's host lists with nothing for the card are left out (LARP_FEWER_LISTS)");
+        let on = fewer_lists_on(GRAPHICS) || fewer_lists_on(COMPUTE);
+        tracing::info!(
+            on,
+            graphics = fewer_lists_on(GRAPHICS),
+            compute = fewer_lists_on(COMPUTE),
+            "host lists: the title's host lists with nothing for the card are left out (LARP_FEWER_LISTS)"
+        );
         on
     })
+}
+
+/// [`fewer_lists`] for the submissions of host queue `queue`:
+/// `LARP_FEWER_LISTS=1` is both queues, `graphics` and `compute` one of
+/// them. (To find by eye which queue's lists a picture that changes with
+/// the switch needs: the player's clothes were seen black with it on.)
+pub(crate) fn fewer_lists_on(queue: usize) -> bool {
+    static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    ON.get_or_init(|| match std::env::var("LARP_FEWER_LISTS").as_deref() {
+        Ok("1") => [true, true],
+        Ok("graphics") => [true, false],
+        Ok("compute") => [false, true],
+        _ => [false, false],
+    })[queue]
 }
 
 /// Whether the title's host lists are looked at for [`title_list`]: with
