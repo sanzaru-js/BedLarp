@@ -509,6 +509,11 @@ struct Inputs {
 /// ([`Presenting::catch_up`]).
 static COPIES: Mutex<[Option<Arc<InputCopies>>; 2]> = Mutex::new([None, None]);
 
+/// With [`fg_async`]: the set of [`COPIES`] (its address; 0: none) the generation of the frame
+/// presented last reads on the compute queue, from that present until the next one, which waits
+/// for it ([`Presenting::catch_up`]): no dispatch recorded meanwhile copies into it.
+static COPIES_READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
 static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
@@ -583,7 +588,21 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut sets = held(&COPIES);
-    let slot = &mut sets[if fg_async() { (COPIED.load(Relaxed) & 1) as usize } else { 0 }];
+    let mut index = if fg_async() { (COPIED.load(Relaxed) & 1) as usize } else { 0 };
+    // Never the set the generation under way reads ([`COPIES_READ`]): a second dispatch of the
+    // title's between two presents would take it in its turn, and its list may run beside that
+    // generation (nothing makes the graphics queue wait for it before the next present).
+    let read = COPIES_READ.load(Relaxed);
+    if read != 0 && sets[index].as_ref().is_some_and(|c| Arc::as_ptr(c) as usize == read) {
+        index ^= 1;
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation: the title dispatched its upscaler again before its next present; the copies of                  the frame's depth and motion vectors go to the set the generation under way does not read (said once)"
+            );
+        }
+    }
+    let slot = &mut sets[index];
     if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
@@ -1817,6 +1836,8 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host, at_once: bool) {
         if at_once {
             self.send_async(host, true, ASYNC_BY_PRESENT);
+            // The graphics queue waits for that generation from here on: its set may be copied into.
+            COPIES_READ.store(0, Relaxed);
             let waiting = std::mem::take(&mut self.waiting);
             for (_, shown) in waiting {
                 match shown {
@@ -2582,6 +2603,7 @@ fn queue_shown(
         // A colour without the interface it reads is not copied into again
         // until the next present.
         crate::hudless::held_by_generation(hudless.as_ref());
+        COPIES_READ.store(Arc::as_ptr(&inputs.copies) as usize, Relaxed);
         p.batch = Some(batch);
         if let Some(until) = until {
             // As a held present's time: not the title's own frame.
