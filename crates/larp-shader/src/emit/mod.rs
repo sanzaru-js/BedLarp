@@ -460,10 +460,18 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// alpha-tested surface can differ.
 /// The pixel programs an AMD host translates with their killed lanes leaving at the kill
 /// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
-/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600), in order. Every such
+/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600; two each learned on two
+/// players' PCs in 4.5.1: 35dff73759428365 on RX 9000 in larp-amd issues 476 and 479,
+/// b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526), in order. Every such
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
-const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
+const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
 
 /// Pixel programs an earlier run on this PC removed the device at (the program of the
 /// command a list stopped at, from device-removed data: `larp_gpu`'s learned list in the
@@ -1434,8 +1442,14 @@ mod no_live_quads_tests {
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
         // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
-        assert_eq!(key(None, true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
-        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(None, true));
+        assert_eq!(
+            key(None, true).as_deref(),
+            Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
+        );
+        assert_eq!(
+            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false),
+            key(None, true)
+        );
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
         assert_ne!(key(Some("1"), true), key(None, true));
         // A list is keyed by its programs, however it is written.
