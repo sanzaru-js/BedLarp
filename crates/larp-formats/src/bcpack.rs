@@ -14,6 +14,10 @@
 
 use std::fmt;
 
+// AVX2 lanes: see the credits in the file (Texbirds / foxhound, via DropItLikeItsHot and
+// victory-bogdy, GPL-3.0).
+mod avx2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -40,7 +44,14 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+///
+/// The source here is this file as it was in larp-amd 4.5.1 (kept beside it
+/// as `bcpack-identity-451.bin`, never compiled): the AVX2 lanes added since
+/// decode byte for byte what that source decodes (`avx2_tests`), so the
+/// stores filled before them stay valid. A change to what [`decode`] writes
+/// must change this (name another snapshot, or go back to
+/// `include_bytes!("bcpack.rs")` and `"bcpack/avx2.rs"`).
+pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack-identity-451.bin"), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -96,6 +107,8 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// The same per model in one block, for the AVX2 lanes.
+    models: Box<[avx2::ModelTable; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -178,6 +191,7 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
+        let models = avx2::models(&freq, &start);
         let rank1 = r.bytes();
         let rank3a = r.bytes();
         let rank3c = r.bytes();
@@ -262,6 +276,7 @@ impl Tables {
             start,
             bucket,
             recip,
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -285,10 +300,21 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
+/// Which lanes [`decode`] runs: AVX2 where the CPU has it, else (or with
+/// `LARP_BCPACK_SCALAR=1`) scalar.
+pub fn lanes_in_use() -> &'static str {
+    if avx2::on() { "AVX2" } else { "scalar" }
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_on(avx2::on(), bc, src, dst, tables)
+}
+
+/// [`decode`] on the AVX2 lanes (`fast`; only where the CPU has AVX2) or the scalar ones.
+fn decode_on(fast: bool, bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -308,8 +334,12 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     };
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    if fast {
+        avx2::lanes(tables, widths, per, blocks, src, &mut records)?;
+    } else {
+        let mut next = src.iter().copied();
+        lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -1216,5 +1246,426 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
+    }
+}
+
+#[cfg(test)]
+mod avx2_tests {
+    use super::*;
+
+    /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
+    /// empty dictionaries.
+    fn tables() -> Vec<u8> {
+        let mut t = Vec::new();
+        for m in 0..MODELS {
+            let g = m / 16;
+            for b in 0..BUCKETS {
+                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
+                t.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        t.extend((0..=255u8).map(|v| v & 0x77)); // rank1 (unused by the tests beyond 2-bit fields)
+        t.extend(0..64u8); // rank3a
+        t.extend(0..=255u8); // rank3c
+        t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4)); // rank4: low 3 bits, next 3 bits
+        t.extend(0..64u8); // rank5
+        for code in 0..512u16 {
+            // Code c: mode 6 (one subset), the only one the tests use.
+            let ctrl: u16 = if code == 0 { 0x46 } else { 0 };
+            t.extend_from_slice(&ctrl.to_le_bytes());
+        }
+        t.resize(TABLES_SIZE, 0);
+        t
+    }
+
+    /// A lane's symbols as one fragment: uniform model, rANS from 2^24, no
+    /// reset, so the lane keeps 2^24 when it ends.
+    fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
+        let f = 1u32 << (15 - width);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (freq, start) = if s == 0 {
+                (f - 1, 1)
+            } else {
+                (f, u32::from(s) * f)
+            };
+            while x >= (freq << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / freq) << 16) + x % freq + start;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        let mut out = vec![0];
+        if bytes.len() > 256 {
+            out[0] |= 0x20;
+            let n = bytes.len() - 257;
+            out.extend_from_slice(&[n as u8, (n >> 8) as u8]);
+        } else {
+            out.push((bytes.len() - 1) as u8);
+        }
+        out.extend(bytes);
+        out
+    }
+
+    /// Interleaves per-lane fragments the way the decoder takes bytes. A lane
+    /// that has finished still asks: a filler fragment (two payload bytes)
+    /// brings its state to 2^24 with a byte latched, which parks it for good.
+    fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
+        let stride = widths.len() * per;
+        let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+            .map(|j| {
+                let syms: Vec<u8> = records
+                    .iter()
+                    .flat_map(|r| r[j * per..j * per + per].to_vec())
+                    .collect();
+                let mut bytes = fragment(widths[j], &syms);
+                bytes.extend([0, 1, 0, 0]);
+                bytes.into()
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut check = vec![0; records.len() * stride];
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            out.push(b);
+            Some(b)
+        };
+        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
+        assert_eq!(check, records.concat());
+        out
+    }
+
+    /// One rANS decode as first written: scan for the bucket, divide for the
+    /// symbol, rebuild its frequency and start from the symbol.
+    fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
+        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
+        let slot = x & 0xffff;
+        let b = start[1..BUCKETS].iter().filter(|&&s| s <= slot).count();
+        let sym = match b {
+            0 => 0,
+            1 => 1,
+            _ => (1u32 << (b - 1)) + (slot - start[b]) / freq[b],
+        } as u8;
+        let (f, c) = if sym == 0 {
+            (freq[0] - 1, 1)
+        } else {
+            let k = (8 - sym.leading_zeros()) as usize;
+            let f = freq[k];
+            (
+                f,
+                ((u32::from(sym) - (1 << (k - 1))) * f + start[k]) & 0xffff,
+            )
+        };
+        (
+            sym,
+            (x >> 16).wrapping_mul(f).wrapping_sub(c).wrapping_add(slot),
+        )
+    }
+
+    /// Pseudo-random records that fit each lane's alphabet; BC7 keeps control
+    /// code 0 (mode 6), the only one the synthetic tables define.
+    fn random_records(widths: &[u8], per: usize, blocks: usize, bc7: bool) -> Vec<Vec<u8>> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        (0..blocks)
+            .map(|_| {
+                let mut r: Vec<u8> = (0..widths.len() * per)
+                    .map(|k| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let alphabet = 1u32 << (widths[k / per] + 1);
+                        (seed as u32 % alphabet) as u8
+                    })
+                    .collect();
+                if bc7 {
+                    r[30] = 0;
+                    r[31] = 0;
+                }
+                r
+            })
+            .collect()
+    }
+
+    /// xorshift64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A payload in any model of `t`: rANS from 2^24 backwards, as
+    /// [`fragment`] for the uniform one. The symbols decode from a lane
+    /// state of 0 and leave it at 2^24.
+    fn payload(t: &Tables, model: usize, symbols: &[u8]) -> Vec<u8> {
+        let (freq, start) = (&t.freq[model], &t.start[model]);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (f, c) = if s == 0 {
+                (freq[0] - 1, 1)
+            } else {
+                let k = (8 - s.leading_zeros()) as usize;
+                (
+                    freq[k],
+                    start[k] + (u32::from(s) - (1 << (k - 1))) * freq[k],
+                )
+            };
+            while x >= (f << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / f) << 16) + x % f + c;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        bytes
+    }
+
+    /// A symbol of `model` as often as the model codes it (a random slot's).
+    fn sample(t: &Tables, model: u8, rng: &mut Rng) -> u8 {
+        loop {
+            let slot = rng.below(1 << 16) as u32;
+            if slot != 0 {
+                return reference_decode(t, model, 0x100 << 16 | slot).0;
+            }
+        }
+    }
+
+    /// A valid stream in the tables `t`: per lane, fragments of random models
+    /// (alphabets shrunk by the header's top bits, all 16 shapes), short and
+    /// long, each but the last ending with a reset, symbols drawn as each
+    /// model codes them; BC7's control lane (`ctrl`) only draws pairs that
+    /// name a control code. Returns the stream and its records.
+    fn random_stream(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        ctrl: bool,
+        rng: &mut Rng,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let stride = widths.len() * per;
+        let mut records = vec![0u8; blocks * stride];
+        let mut queues = Vec::new();
+        for (j, &w) in widths.iter().enumerate() {
+            let count = blocks * per;
+            let (mut syms, mut bytes) = (Vec::with_capacity(count), Vec::new());
+            while syms.len() < count {
+                let most = if rng.below(4) == 0 { 2000 } else { 120 };
+                let n = (per * (1 + rng.below(most) as usize)).min(count - syms.len());
+                let shrink = rng.below(u64::from(w.min(3)) + 1) as u8;
+                let shape = rng.below(16) as u8;
+                let model = (w - shrink) * 16 + shape;
+                let mut frag = Vec::with_capacity(n);
+                while frag.len() < n {
+                    let pair = [
+                        sample(t, model, rng),
+                        if per == 2 { sample(t, model, rng) } else { 0 },
+                    ];
+                    if ctrl
+                        && j == 15
+                        && t.ctrl7[usize::from(pair[1] & 15) << 5 | usize::from(pair[0] & 31)] == 0
+                    {
+                        continue;
+                    }
+                    frag.extend_from_slice(&pair[..per]);
+                }
+                let last = syms.len() + n == count;
+                let body = payload(t, usize::from(model), &frag);
+                let mut head = shrink << 6 | shape | if last { 0 } else { 0x10 };
+                if body.len() > 256 {
+                    head |= 0x20;
+                    let k = body.len() - 257;
+                    bytes.extend_from_slice(&[head, k as u8, (k >> 8) as u8]);
+                } else {
+                    bytes.extend_from_slice(&[head, (body.len() - 1) as u8]);
+                }
+                bytes.extend(body);
+                syms.extend(frag);
+            }
+            // The filler that parks the lane (see `stream`).
+            bytes.extend([0, 1, 0, 0]);
+            for (i, &sym) in syms.iter().enumerate() {
+                records[(i / per) * stride + j * per + i % per] = sym;
+            }
+            queues.push(std::collections::VecDeque::from(bytes));
+        }
+        let mut src = Vec::new();
+        let mut check = vec![0; records.len()];
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            src.push(b);
+            Some(b)
+        };
+        lanes(t, widths, per, blocks, fetch, &mut check).unwrap();
+        assert_eq!(check, records, "the reference lanes decode what was coded");
+        (src, records)
+    }
+
+    const LAYOUTS: [(u8, &[u8], usize); 6] = [
+        (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        (4, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        (6, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    ];
+
+    /// The AVX2 lanes give what the scalar lanes give, result and every
+    /// record byte, on every layout in our tables and the shipped ones:
+    /// valid streams (all model shapes, short and long fragments, resets),
+    /// the uniform-model ones, and the same with flipped bits, cut short,
+    /// or noise.
+    #[test]
+    fn avx2_lanes_are_the_scalar_lanes() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = Rng(0x0dd5_eed5_a5a5_1234);
+        let (mut runs, mut errors) = (0, 0);
+        for (shipped, t) in [
+            (false, Tables::parse(&tables()).unwrap()),
+            (true, Tables::builtin().unwrap()),
+        ] {
+            for (bc, widths, per) in LAYOUTS {
+                for blocks in [1, 2, 3, 17, 255, 256, 257, 1000, 3000] {
+                    let (src, records) =
+                        random_stream(&t, widths, per, blocks, shipped && bc == 7, &mut rng);
+                    let mut inputs = vec![
+                        src.clone(),
+                        stream(&t, widths, per, &random_records(widths, per, blocks, false)),
+                    ];
+                    for _ in 0..6 {
+                        let mut bad = src.clone();
+                        for _ in 0..=rng.below(3) {
+                            let k = rng.below(bad.len() as u64) as usize;
+                            bad[k] ^= 1 << rng.below(8);
+                        }
+                        inputs.push(bad);
+                    }
+                    inputs.push(src[..rng.below(src.len() as u64) as usize].to_vec());
+                    inputs.push((0..src.len()).map(|_| rng.next() as u8).collect());
+                    for (n, input) in inputs.iter().enumerate() {
+                        let (mut want, mut got) =
+                            (vec![0x5au8; records.len()], vec![0xa5u8; records.len()]);
+                        let mut next = input.iter().copied();
+                        let w = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
+                        let g = avx2::lanes(&t, widths, per, blocks, input, &mut got);
+                        assert_eq!(g, w, "BC{bc}, {blocks} blocks, input {n}");
+                        if w.is_ok() {
+                            assert!(got == want, "BC{bc}, {blocks} blocks, input {n}");
+                        } else {
+                            errors += 1;
+                        }
+                        if n == 0 {
+                            assert!(got == records, "BC{bc}, {blocks} blocks: the coded records");
+                        }
+                        runs += 1;
+                    }
+                }
+            }
+        }
+        // Both outcomes were exercised.
+        assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
+    }
+
+    /// [`decode`] writes the same blocks on both lanes: whole decodes (lanes, references,
+    /// residuals, packing) of valid streams in the shipped tables, every format, and the same
+    /// outcome on damaged ones.
+    #[test]
+    fn decode_is_the_same_on_both_lanes() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0x5eed_0bad_cafe_f00d);
+        let mut decoded = 0;
+        for (bc, widths, per) in LAYOUTS {
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            for blocks in [1, 5, 64, 257, 1024, 4096] {
+                let (src, _) = random_stream(&t, widths, per, blocks, bc == 7, &mut rng);
+                let mut cut = src.clone();
+                cut.truncate(src.len() / 2);
+                let mut flipped = src.clone();
+                let k = rng.below(flipped.len() as u64) as usize;
+                flipped[k] ^= 0x40;
+                for (n, input) in [src, cut, flipped].iter().enumerate() {
+                    let (mut want, mut got) = (vec![0x11u8; blocks * block], vec![0xeeu8; blocks * block]);
+                    let w = decode_on(false, bc, input, &mut want, &t);
+                    let g = decode_on(true, bc, input, &mut got, &t);
+                    assert_eq!(g, w, "BC{bc}, {blocks} blocks, input {n}");
+                    if w.is_ok() {
+                        assert!(got == want, "BC{bc}, {blocks} blocks, input {n}");
+                        decoded += 1;
+                    }
+                }
+            }
+        }
+        assert!(decoded >= 36, "{decoded} whole decodes compared");
+    }
+
+    /// Scalar against AVX2 lanes on synthetic streams (no game data):
+    /// `cargo test --release -p larp-formats bcpack_avx2_speedup -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_avx2_speedup() {
+        assert!(std::is_x86_feature_detected!("avx2"));
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let shipped = Tables::builtin().unwrap();
+        let uniform = Tables::parse(&tables()).unwrap();
+        let (mut all_scalar, mut all_avx2) = (0.0, 0.0);
+        for (name, t) in [("shipped", &shipped), ("uniform", &uniform)] {
+            for (bc, widths, per) in LAYOUTS {
+                let blocks = 1 << 14;
+                let src = if name == "uniform" {
+                    stream(t, widths, per, &random_records(widths, per, blocks, false))
+                } else {
+                    random_stream(t, widths, per, blocks, bc == 7, &mut rng).0
+                };
+                let mut out = vec![0u8; blocks * widths.len() * per];
+                let runs = 40;
+                let mut time = |f: &mut dyn FnMut(&mut [u8])| {
+                    let mut best = f64::MAX;
+                    for _ in 0..runs {
+                        let started = std::time::Instant::now();
+                        f(std::hint::black_box(&mut out));
+                        best = best.min(started.elapsed().as_secs_f64());
+                    }
+                    best
+                };
+                let scalar = time(&mut |o| {
+                    let mut next = std::hint::black_box(&src).iter().copied();
+                    lanes(t, widths, per, blocks, |_| next.next(), o).unwrap();
+                });
+                let fast = time(&mut |o| {
+                    avx2::lanes(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap()
+                });
+                all_scalar += scalar;
+                all_avx2 += fast;
+                println!(
+                    "BC{bc} {name}: {blocks} blocks, {} input bytes; lanes scalar {:.1} ns/block, AVX2 {:.1} ns/block, {:.2}x",
+                    src.len(),
+                    scalar * 1e9 / blocks as f64,
+                    fast * 1e9 / blocks as f64,
+                    scalar / fast
+                );
+            }
+        }
+        println!("all layouts: {:.2}x", all_scalar / all_avx2);
     }
 }
