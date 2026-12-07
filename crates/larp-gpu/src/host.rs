@@ -637,6 +637,38 @@ mod copy_runs_tests {
     }
 }
 
+/// `LARP_COPY_WAIT_SPIN_US=<n>`: how long [`Host::behind_copies`] looks at
+/// the copy queue's fence before it puts a wait on a host queue (0, the
+/// default: not at all; at most 2000).
+fn copy_wait_spin_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let us = std::env::var("LARP_COPY_WAIT_SPIN_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(2000);
+        if us > 0 {
+            tracing::info!(us, "copy queue: its fence is looked at before a host queue is told to wait for it (LARP_COPY_WAIT_SPIN_US)");
+        }
+        us
+    })
+}
+
+/// Since the last report: the looks of [`copy_wait_spin_us`], those that
+/// saw the fence reach the value (no wait put on the queue), and the
+/// microseconds they took.
+static COPY_SPINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// With `LARP_CARD_TIMES` and [`copy_wait_spin_us`]: what the looks did.
+pub(crate) fn copy_spin_report(frames: f64) {
+    let [tries, reached, us] = COPY_SPINS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if tries > 0 {
+        tracing::info!(
+            "copy queue waits (LARP_COPY_WAIT_SPIN_US), per frame over {frames:.0} frames: {:.1} looks at its fence before              a wait, {:.1} of them saw it reach the value (no wait put on the host queue), {:.3} ms looking",
+            tries as f64 / frames,
+            reached as f64 / frames,
+            us as f64 / 1e3 / frames
+        );
+    }
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -6926,6 +6958,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -7004,6 +7037,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -7143,6 +7177,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        crate::cardzones::event(crate::queues::GRAPHICS, || "copy queue: ExecuteCommandLists".to_owned());
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -7174,6 +7209,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    crate::cardzones::event(crate::queues::GRAPHICS, || "copy queue: ExecuteCommandLists".to_owned());
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -7204,6 +7240,7 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            crate::cardzones::event(crate::queues::GRAPHICS, || format!("copy queue: Signal(copy fence {value})"));
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -7230,12 +7267,41 @@ impl Host {
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
             return;
         }
+        // `LARP_COPY_WAIT_SPIN_US`: the copies are short and the copy queue
+        // is mostly idle, so its fence reaches the value within some tens
+        // of microseconds; this thread looks at it that long before it
+        // puts a wait on the queue. A wait the queue was never told to
+        // make costs the card nothing; one it was told to make it stands
+        // at when it comes to it, however long ago the copies ran
+        // (LARP_CARD_TIMES: "behind a wait for the copy queue"). The order
+        // is the same either way: the copies have run before the lists.
+        let spin = copy_wait_spin_us();
+        if spin > 0 {
+            let began = std::time::Instant::now();
+            let budget = std::time::Duration::from_micros(spin);
+            let mut reached = false;
+            while began.elapsed() < budget {
+                // SAFETY: a plain query.
+                if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+                    reached = true;
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            COPY_SPINS[0].fetch_add(1, Ordering::Relaxed);
+            COPY_SPINS[1].fetch_add(u64::from(reached), Ordering::Relaxed);
+            COPY_SPINS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if reached {
+                return;
+            }
+        }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::event(queue, || format!("Wait(copy fence {value})"));
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -7388,6 +7454,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -7535,6 +7602,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -7628,6 +7696,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -8030,6 +8099,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -8068,6 +8138,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -8322,6 +8393,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                crate::cardzones::event(crate::queues::GRAPHICS, || "read now: ExecuteCommandLists + Signal, waited for".to_owned());
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
@@ -8471,6 +8543,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                crate::cardzones::event(crate::queues::GRAPHICS, || format!("relay fetch: ExecuteCommandLists({}) + Signal", lists.len()));
                 graphics.ExecuteCommandLists(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -8909,6 +8982,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -8978,6 +9052,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
+        crate::cardzones::event(queue, || format!("Wait(other queue's fence {value}) why {why}"));
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -9101,6 +9176,7 @@ impl Host {
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        crate::cardzones::event(queue, || format!("Signal(own fence {value})"));
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -9119,6 +9195,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            crate::cardzones::event(queue, || format!("ExecuteCommandLists({} lists)", lists.len()));
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -9158,6 +9235,7 @@ impl Host {
             // its bottom-of-pipe writes count from.
             if end > start {
                 crate::cardzones::sending(self, queue);
+                crate::cardzones::event(queue, || format!("ExecuteCommandLists({} lists, a group)", end - start));
                 // SAFETY: closed lists and our queue.
                 unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
             }
@@ -9250,6 +9328,7 @@ impl Host {
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
+        crate::cardzones::event(crate::queues::GRAPHICS, || format!("tile mappings (unmaps {unmaps})"));
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
@@ -9261,6 +9340,7 @@ impl Host {
     pub(crate) fn geometry_tiles_sent(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
+        crate::cardzones::event(crate::queues::GRAPHICS, || format!("Signal(tiles fence {value})"));
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
@@ -9288,6 +9368,7 @@ impl Host {
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
+        crate::cardzones::event(crate::queues::GRAPHICS, || format!("copy queue: Wait(tiles fence {value})"));
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
@@ -9495,7 +9576,9 @@ impl Host {
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
+        crate::cardzones::event(crate::queues::GRAPHICS, || "frame generation: ExecuteCommandLists + Signal".to_owned());
         unsafe {
+            crate::cardzones::event(crate::queues::GRAPHICS, || "a send ahead: ExecuteCommandLists".to_owned());
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
@@ -13143,7 +13226,24 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 /// the pictures queued at once each need a buffer, and a list that writes a
 /// buffer still queued waits on the graphics queue.
 fn buffers() -> u32 {
-    if crate::dlssfg::presents_held() { 4 } else { 2 }
+    // `LARP_SWAP_BUFFERS=3..8`: that many, where presents are not held (2
+    // by default). With two, a list that writes the buffer the display
+    // still shows stands on the graphics queue, and every list behind it,
+    // until the buffer presented before it is flipped in at the display's
+    // next refresh: with frame generation that is its second picture of
+    // each frame, which stood for half a refresh on average
+    // (LARP_CARD_TIMES: "between lists" before "frame generation, a
+    // picture into the swap chain's buffer"). With a third buffer the list
+    // writes one the display does not show.
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let n = std::env::var("LARP_SWAP_BUFFERS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (2..=8).contains(n));
+        if let Some(n) = n {
+            tracing::info!(buffers = n, "swap chain: buffers as asked (LARP_SWAP_BUFFERS)");
+        }
+        n
+    });
+    if crate::dlssfg::presents_held() { asked.unwrap_or(4).max(4) } else { asked.unwrap_or(2) }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -13977,7 +14077,9 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
+                crate::cardzones::event(crate::queues::GRAPHICS, || "Present begins".to_owned());
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::cardzones::event(crate::queues::GRAPHICS, || "Present returned".to_owned());
                 crate::xefg::after_present();
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

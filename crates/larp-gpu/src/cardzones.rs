@@ -474,6 +474,79 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
+/// Lists of the layer's own that no flight lands (frame generation's:
+/// the generation and each picture's copy into the swap chain's buffer),
+/// sent to the graphics queue with a fence of their sender's signalled
+/// behind them: read at the next report once the fence has reached the
+/// value ([`foreign_landed`]). Without them their time on the card stood
+/// in the time between lists as if the card were idle.
+static FOREIGN: Mutex<Vec<(Layer, windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+
+/// At the start of `list`, an open list of the layer's own that is sent to
+/// the graphics queue by itself and that no flight lands: its first
+/// timestamp, under `name`. With the sums on only. [`foreign_close`] takes
+/// its last, [`foreign_sent`] keeps it until it has run.
+pub(crate) fn foreign(list: &ID3D12GraphicsCommandList, name: &'static str) -> Option<Layer> {
+    if !times() {
+        return None;
+    }
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let mut layer = match spare {
+        Some(layer) => layer,
+        None => {
+            let stamps = stamps(3)?;
+            let zones = OnList::default();
+            zones.marks().stamps = Some(stamps);
+            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+        }
+    };
+    layer.zones.reset();
+    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, true, None);
+    layer.sent = Sending::default();
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    Some(layer)
+}
+
+/// Before `list`, begun with [`foreign`], is closed: its last timestamp
+/// and the read-back; how it is sent is noted (it goes to the graphics
+/// queue right after its close).
+pub(crate) fn foreign_close(list: &ID3D12GraphicsCommandList, layer: &mut Layer) {
+    close_on(list, &layer.zones);
+    if let Some(host) = crate::host::host() {
+        layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+    }
+}
+
+/// `layer`'s list was sent with `fence` signalled at `value` behind it.
+pub(crate) fn foreign_sent(layer: Layer, fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+    FOREIGN.lock().unwrap_or_else(|e| e.into_inner()).push((layer, fence.clone(), value));
+}
+
+/// `layer`'s list did not run: its timestamps are used again.
+pub(crate) fn foreign_dropped(layer: Layer) {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
+}
+
+/// Before a report: the lists of [`FOREIGN`] the card has run are landed.
+fn foreign_landed() {
+    let mut waiting = FOREIGN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done = Vec::new();
+    let mut i = 0;
+    while i < waiting.len() {
+        // SAFETY: a plain query of a fence.
+        if unsafe { waiting[i].1.GetCompletedValue() } >= waiting[i].2 {
+            done.push(waiting.remove(i).0);
+        } else {
+            i += 1;
+        }
+    }
+    drop(waiting);
+    for layer in &done {
+        landed_on(layer.queue, &layer.zones, layer.sent);
+    }
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+}
+
 /// A wait a host queue was told to make before it runs what is sent to it
 /// from then on ([`behind`]): for the copy queue's fence.
 pub(crate) const WAIT_COPY: u8 = 1;
@@ -687,6 +760,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             end,
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
+            first: if trace().is_some() { m.marks[0].name.clone() } else { Cow::Borrowed("") },
+            marks: m.marks.len(),
         });
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
@@ -752,6 +827,104 @@ struct Span {
     end: u64,
     sent: Sending,
     last: Cow<'static, str>,
+    /// For the trace ([`trace`]): its first mark and how many it has.
+    first: Cow<'static, str>,
+    marks: usize,
+}
+
+/// `LARP_CARD_TRACE=<file>` (with `LARP_CARD_TIMES`): three of the reports
+/// (the 6th, 9th and 12th) also write 80 ms of both queues' lists and of
+/// what was sent to the queues ([`event`]) to the file, in the card's
+/// time: what stands in each stretch between two lists.
+fn trace() -> Option<&'static std::path::Path> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("LARP_CARD_TRACE").filter(|v| !v.is_empty() && times()).map(Into::into)).as_deref()
+}
+
+/// What was sent to the queues since the last report, for the trace: the
+/// queue's clock at the call, the queue, the thread and what.
+static EVENTS_LOG: Mutex<Vec<(u64, usize, u64, String)>> = Mutex::new(Vec::new());
+
+/// Something is sent to host queue `queue` now (a wait, a signal, lists,
+/// tile mappings, a present): noted for the trace.
+#[inline]
+pub(crate) fn event(queue: usize, what: impl FnOnce() -> String) {
+    if trace().is_none() {
+        return;
+    }
+    let Some((clock, _)) = crate::host::host().and_then(|h| h.queue_clock(queue)) else { return };
+    // SAFETY: a plain query.
+    let thread = u64::from(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+    EVENTS_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((clock, queue, thread, what()));
+}
+
+/// The trace of one report, before the spans are summed.
+fn trace_write() {
+    static REPORTS: AtomicU64 = AtomicU64::new(0);
+    let Some(file) = trace() else { return };
+    let events = std::mem::take(&mut *EVENTS_LOG.lock().unwrap_or_else(|e| e.into_inner()));
+    let n = REPORTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if ![6, 9, 12].contains(&n) {
+        return;
+    }
+    let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(0)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else { return };
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    let mut from = u64::MAX;
+    for queue in 0..2 {
+        let spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(lo), Some(hi)) = (spans.spans.iter().map(|s| s.start).min(), spans.spans.iter().map(|s| s.end).max()) {
+            from = from.min(lo + (hi - lo) / 3);
+        }
+    }
+    if from == u64::MAX {
+        return;
+    }
+    let to = from + hz * 80 / 1000;
+    let ms = |t: u64| (t as f64 - from as f64) * 1e3 / hz as f64;
+    for queue in 0..2 {
+        let spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<&Span> = spans.spans.iter().collect();
+        sorted.sort_unstable_by_key(|s| s.start);
+        let mut reach = 0;
+        for s in sorted {
+            if s.start >= from && s.start < to {
+                let gap = if reach != 0 && s.start > reach { ms(s.start) - ms(reach) } else { 0.0 };
+                rows.push((
+                    s.start,
+                    format!(
+                        "{:9.3} {} LIST  took {:7.3} gap-before {:6.3} sub {} sent-at {:9.3} behind {} marks {} [{} .. {}]",
+                        ms(s.start),
+                        ["G", "C"][queue],
+                        ms(s.end) - ms(s.start),
+                        gap,
+                        s.sent.submission,
+                        if s.sent.clock == 0 { f64::NAN } else { ms(s.sent.clock) },
+                        s.sent.behind,
+                        s.marks,
+                        s.first,
+                        s.last
+                    ),
+                ));
+            }
+            reach = reach.max(s.end);
+        }
+    }
+    // (Events up to 40 ms before the window: what the lists were sent with.)
+    for (clock, queue, thread, what) in events {
+        if clock + hz * 40 / 1000 >= from && clock < to {
+            rows.push((clock, format!("{:9.3} {} event thread {thread} {what}", ms(clock), ["G", "C"][queue])));
+        }
+    }
+    rows.sort_by_key(|r| r.0);
+    let mut text = format!("=== report {n}: 80 ms of the card's time, ms from the window's start ===\n");
+    for (_, row) in rows {
+        text.push_str(&row);
+        text.push('\n');
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = f.write_all(text.as_bytes());
+    }
 }
 
 /// A host queue's lists landed since the last report, and of those before
@@ -793,6 +966,9 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// `inside` (0) and `sent` by the waits ahead (1 + `WAIT_` bits), by
+    /// the stretch's length: under 20 us, 100 us, 500 us, and longer.
+    sizes: [[Sum; 4]; 9],
 }
 
 impl Sum {
@@ -826,8 +1002,15 @@ fn between(queue: usize, late: u64) -> Gaps {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
+            let size = |ticks: u64| match ticks {
+                t if t < late / 50 => 0,
+                t if t < late / 10 => 1,
+                t if t < late / 2 => 2,
+                _ => 3,
+            };
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
                 gaps.inside.add(gap);
+                gaps.sizes[0][size(gap)].add(gap);
                 gap
             } else if s.sent.clock == 0 {
                 gaps.unknown.add(gap);
@@ -838,6 +1021,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
+                gaps.sizes[1 + behind][size(s.start - cut)].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
@@ -874,6 +1058,8 @@ pub(crate) fn report() {
     if !times() {
         return;
     }
+    foreign_landed();
+    trace_write();
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -885,6 +1071,8 @@ pub(crate) fn report() {
     // On the graphics queue, the time a list was the queue's and not begun,
     // by the last kind of work before it: all of them.
     let mut afters: Vec<String> = Vec::new();
+    // The time between lists by the stretches' lengths.
+    let mut sized: Vec<String> = Vec::new();
     // With `passes`: per queue its sums by event, in ms.
     let mut by_pass: Vec<PassMs> = Vec::new();
     for queue in 0..2 {
@@ -918,6 +1106,17 @@ pub(crate) fn report() {
                 all.push((ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), name));
             }
         };
+        for (class, sizes) in gaps.sizes.iter().enumerate() {
+            if sizes.iter().any(|s| s.stretches > 0) {
+                let name = if class == 0 { "lists of one submission" } else { behind_name(class as u8 - 1) };
+                let parts: Vec<String> = sizes
+                    .iter()
+                    .zip(["under 20 us", "under 100 us", "under 500 us", "longer"])
+                    .map(|(s, size)| format!("{size} {:.3} ms in {:.1}", ms(s.ticks) / frames, s.stretches as f64 / frames))
+                    .collect();
+                sized.push(format!("{name}{tag}: {}", parts.join(", ")));
+            }
+        }
         gap(gaps.all, format!("{BETWEEN}{tag}"));
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
@@ -999,8 +1198,15 @@ pub(crate) fn report() {
     }
     crate::framewaits::report(frames);
     crate::queues::lists_report(frames);
+    crate::host::copy_spin_report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    if !sized.is_empty() {
+        tracing::info!(
+            "the time between lists by the stretch's length (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
+            sized.join("; ")
+        );
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
