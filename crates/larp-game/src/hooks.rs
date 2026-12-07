@@ -1201,6 +1201,58 @@ impl AudioMixUnlock {
     }
 }
 
+/// The local player and the title's own set position, for the layer's
+/// noclip (`larp_hle::noclip`). Measured on this build (the player's ped
+/// and its matrix read, the set position called on the update thread);
+/// the entry below is the function's, compared before it is ever called.
+#[derive(Debug, Clone, Copy)]
+pub struct Player {
+    /// Offset in the image of the local player's ped: a qword, 0 before
+    /// the world.
+    pub ped: usize,
+    /// The set position, the ped's vtable entry `set_position_slot`
+    /// (`ped + 0` is the vtable): `(entity, &world position, update world,
+    /// update physics, warp)`, the position four floats aligned on 16 bytes
+    /// (w 0), the three flags bytes (the fifth argument on the stack). It
+    /// keeps the position as a 32 m sector and the place in it. Writing the
+    /// ped's matrix instead does not hold: the physics rewrites it before
+    /// the next update.
+    pub set_position: Function,
+    pub set_position_slot: usize,
+    /// In a ped: the entity type (a byte, 3 for a ped), and the rows of its
+    /// matrix, 16 bytes each: right, forward, and the position, whose x and
+    /// y are in its sector and whose fourth float holds the sector's x and
+    /// y as two i16 (world = place + 32 m times the sector).
+    pub type_at: usize,
+    pub right_at: usize,
+    pub forward_at: usize,
+    pub position_at: usize,
+}
+
+/// The title's clock and weather, for the layer's benchmark
+/// (`larp_hle::bench`, `LARP_BENCH`), which sets them before it measures so
+/// runs are comparable. Ported from ReVIctory (`victory-hle` `bench.rs` and
+/// `title_cheats.rs`, GPL-3.0-or-later; the same build); the globals below
+/// are the RIP-relative targets in the functions' own code (checked against
+/// the dump, 2026-12-07). Both functions are called on the update thread
+/// at the start of an in-game tick, their entries compared first.
+#[derive(Debug, Clone, Copy)]
+pub struct Environment {
+    /// `(hour, minute, second)`: sets the clock (`CLOCK_SetTimeOfDayExact`).
+    pub set_clock: Function,
+    /// `(weather index, flags)`, flags bit 0 locks the weather
+    /// (`WEATHER_SetWeatherTypeImmediate`).
+    pub set_weather: Function,
+    /// Offset in the image of the weather table's count (u32), which the
+    /// weather setter compares the index against.
+    pub weather_count: usize,
+    /// Offset in the image of the clock's hour and minute (two u32).
+    pub clock_time: usize,
+    /// Offset in the image of the clock's pause byte (1: the clock's update
+    /// leaves the time as it is).
+    pub clock_paused: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1285,6 +1337,8 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub player: Option<Player>,
+    pub environment: Option<Environment>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1995,6 +2049,29 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+    }),
+    player: Some(Player {
+        ped: 0xAB5_6E38,
+        set_position: Function {
+            rva: 0x52A_E150,
+            // Eight pushes; sub rsp, 58h.
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        set_position_slot: 47,
+        type_at: 0x30,
+        right_at: 0x40,
+        forward_at: 0x50,
+        position_at: 0x70,
+    }),
+    environment: Some(Environment {
+        // push rsi, rdi, rbx; sub rsp, 50h.
+        set_clock: Function { rva: 0x1AB_9B20, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        // push rsi, rdi; sub rsp, 28h.
+        set_weather: Function { rva: 0x237_1E60, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        weather_count: 0xAB4_5E80,
+        clock_time: 0xAB5_CDD0,
+        clock_paused: 0x7F0_28EA,
     }),
 }];
 
