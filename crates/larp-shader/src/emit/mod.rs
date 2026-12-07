@@ -192,6 +192,10 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 a select's arms read through a select on the same condition
+///   (through instructions nothing else reads) take that select's arm of
+///   the same side (`bitcode::opt::SELECTS`, from ReVIctory); not on
+///   unless asked: `255` is every pass with it.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -209,7 +213,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::ALL, |n| n & (bitcode::opt::ALL | bitcode::opt::SELECTS))
 }
 
 /// `LARP_ADDR_FOLD`: buffer byte offsets made without the operations that
@@ -1511,6 +1515,21 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod shader_opt_tests {
+    use super::{bitcode::opt, parse_shader_opt};
+
+    /// Unset, every pass but [`opt::SELECTS`], as before it; asked, with it.
+    #[test]
+    fn selects_are_narrowed_only_where_asked() {
+        assert_eq!(parse_shader_opt(None), opt::ALL);
+        assert_eq!(opt::ALL & opt::SELECTS, 0);
+        assert_eq!(parse_shader_opt(Some("255")), opt::ALL | opt::SELECTS);
+        assert_eq!(parse_shader_opt(Some("0x80")), opt::SELECTS);
+        assert_eq!(parse_shader_opt(Some("127")), opt::ALL);
     }
 }
 
