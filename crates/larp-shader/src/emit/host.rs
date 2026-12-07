@@ -120,6 +120,21 @@ impl Host {
         }
     }
 
+    /// The device's vendor (`VendorId`, 0x1002 for AMD); 0 where DXGI does
+    /// not say.
+    pub fn vendor(&self) -> u32 {
+        // SAFETY: plain DXGI calls with valid out pointers.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return 0;
+            };
+            factory
+                .EnumAdapterByLuid::<IDXGIAdapter1>(self.device.GetAdapterLuid())
+                .and_then(|a| a.GetDesc1())
+                .map_or(0, |d| d.VendorId)
+        }
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.

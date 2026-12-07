@@ -191,9 +191,19 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
+    // Translated as for this machine's device, as the runtime does when it
+    // makes its device (`larp-gpu` `host.rs`): the AMD forms where it is AMD.
+    // Without a device (and with no --pipelines to need one) as not AMD.
+    let host = Host::new();
     if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+        if let Err(e) = &host {
+            anyhow::bail!("{e}");
+        }
     }
+    let amd = host.as_ref().is_ok_and(|h| h.vendor() == 0x1002);
+    larp_shader::emit::set_host_amd(amd);
+    println!("host         {}", if amd { "AMD" } else { "not AMD" });
+    drop(host);
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());

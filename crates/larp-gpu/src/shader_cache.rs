@@ -215,6 +215,9 @@ fn build() -> &'static [u8; 32] {
         if let Some(switches) = larp_shader::emit::codegen_key() {
             tracing::info!("shaders: {switches} on");
         }
+        if larp_shader::emit::shader_opt() & larp_shader::emit::SHADER_OPT_SELECTS != 0 {
+            tracing::info!("shaders: LARP_SHADER_OPT narrowing of guarded selects (128) on");
+        }
         let revisions = larp_shader::emit::key::revisions_digest();
         let by_revisions = {
             let mut hash = blake3::Hasher::new();
