@@ -67,6 +67,9 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+// The release heap: mimalloc, or Windows' (`LARP_MIMALLOC=0`).
+#[cfg(all(windows, not(feature = "diagnostics")))]
+mod own_heap;
 pub mod descriptor;
 pub mod device;
 mod draw;
