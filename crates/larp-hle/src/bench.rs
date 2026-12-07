@@ -828,7 +828,7 @@ fn finish(status: &str, run_start: Instant, lines: &[String], spec: &str) -> ! {
         tracing::info!("BENCH_SUMMARY {l}");
     }
     if let Some((passes, frames)) = larp_gpu::bench::passes_summary(25) {
-        tracing::info!("BENCH_PASSES frames={frames:.0} card_ms_by_pix_event: {passes}");
+        tracing::info!("BENCH_PASSES frames={frames:.0} card_ms_by_pix_event_or_target_set: {passes}");
     }
     if status != "ok" {
         crate::modules::lifecycle::set_exit_code(3);

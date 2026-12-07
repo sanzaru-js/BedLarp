@@ -231,6 +231,7 @@ pub(crate) fn log_marker(source: &str, marker: &DecodedMarker) {
 /// Logs an `InsertTimingMarker` opcode when marker logging is enabled.
 #[inline]
 pub(crate) fn log_timing_marker(source: &str, opcode: u8) {
+    crate::cardzones::pix_called();
     let f = flags();
     if f & FLAG_LOG != 0 {
         tracing::info!(target: "larp_gpu::pix", source, opcode, "pix: timing marker");
@@ -271,6 +272,7 @@ pub(crate) unsafe fn decode_marker_ptr(
     if !enabled() {
         return None;
     }
+    crate::cardzones::pix_called();
     // SAFETY: caller upholds `wire_bytes`.
     let bytes = unsafe { wire_bytes(data, size) };
     decode_marker(default_kind, metadata, bytes)
@@ -288,6 +290,7 @@ pub(crate) unsafe fn decode_gpu_marker_ptr(
     if !enabled() {
         return None;
     }
+    crate::cardzones::pix_called();
     // SAFETY: caller upholds `wire_bytes`.
     let bytes = unsafe { wire_bytes(data, size) };
     decode_gpu_marker(opcode, bytes)
