@@ -863,14 +863,17 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         set_host_amd(true);
         set_host_rdna2(false);
-        set_host_max_wave(64);
+        // LARP_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
+        let wave = std::env::var("LARP_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
+        set_host_max_wave(wave);
         let wanted = std::env::var("LARP_DUMP_PROGRAMS").unwrap_or_default().to_ascii_lowercase();
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let stored = ListedShaders::new(&bytes);
         let (mut written, mut failed) = (0usize, 0usize);
         for (short, (_, container, _)) in &stored.0 {
+            // `all`: every program of the cache; `all-compute`: its compute programs.
             let all_compute = wanted == "all-compute";
-            if !all_compute && !wanted.split(',').any(|w| w.trim() == short.as_str()) {
+            if wanted != "all" && !all_compute && !wanted.split(',').any(|w| w.trim() == short.as_str()) {
                 continue;
             }
             match translate(container) {
