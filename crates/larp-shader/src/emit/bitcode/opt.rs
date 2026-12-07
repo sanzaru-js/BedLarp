@@ -1277,6 +1277,34 @@ impl Module {
         if tree.order.iter().all(|&b| top[b] == b) {
             return false;
         }
+        // The loops each block is in, by their heads (a branch back to a
+        // block that dominates the branching one closes a loop). Nothing
+        // moves into a loop it was not in: its exit's work would run at
+        // every turn, on that turn's values, and a read of a buffer the
+        // host does not bound would be made at addresses the program never
+        // reads.
+        let mut loops: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &b in &tree.order {
+            for &h in succs(b).iter() {
+                let mut d = b;
+                while depth[d] > depth[h] {
+                    d = idom[d];
+                }
+                if d != h {
+                    continue;
+                }
+                let mut work = vec![b];
+                while let Some(x) = work.pop() {
+                    if loops[x].contains(&(h as u32)) {
+                        continue;
+                    }
+                    loops[x].push(h as u32);
+                    if x != h {
+                        work.extend(tree.preds[x].iter().copied());
+                    }
+                }
+            }
+        }
         let effects = self.effects();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let movable: Vec<bool> = self
@@ -1332,6 +1360,14 @@ impl Module {
                         }
                     }
                 });
+                // (down from there to the first block in no loop this one is out of)
+                while low != b && !loops[low].iter().all(|h| loops[b].contains(h)) {
+                    let mut d = b;
+                    while idom[d] != low {
+                        d = idom[d];
+                    }
+                    low = d;
+                }
                 if low == b {
                     kept.push(i);
                     continue;
@@ -2341,6 +2377,34 @@ mod tests {
         m.optimise(ALL | HOIST);
         assert_eq!(count(&m, blocks, Bin::Add), [1, 0, 1]);
         assert_eq!(count(&m, blocks, Bin::Mul), [0, 1, 0]);
+    }
+
+    #[test]
+    fn what_comes_after_a_loop_does_not_move_into_it() {
+        let Made { mut m, b, x, keep, .. } = made();
+        let one = m.i32(1);
+        let (head, turn, after) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        let i32t = m.int(32);
+        let i = m.phi(head, i32t);
+        let c = m.cmp(head, pred::IULT, i, x);
+        m.terminate(head, Term::CondBr(c, turn, after));
+        let next = m.bin(turn, Bin::Add, i, one);
+        m.call(turn, keep, vec![next]);
+        m.terminate(turn, Term::Br(head));
+        let zero = m.i32(0);
+        m.set_phi(i, vec![(zero, b), (next, turn)]);
+        // Of the loop's counter: stays after the loop. Of what the entry
+        // has: goes there.
+        let of_counter = m.bin(after, Bin::Mul, i, x);
+        let of_entry = m.bin(after, Bin::Xor, x, one);
+        m.call(after, keep, vec![of_counter]);
+        m.call(after, keep, vec![of_entry]);
+        m.terminate(after, Term::Ret);
+        m.optimise(ALL | HOIST);
+        let has = |blk: usize, op: Bin| m.blocks[blk].body.iter().any(|&k| matches!(m.insts[k as usize].op, Op::Bin(o, ..) if o == op));
+        assert!(has(after, Bin::Mul) && !has(head, Bin::Mul));
+        assert!(has(b, Bin::Xor) && !has(after, Bin::Xor));
     }
 
     #[test]
