@@ -1006,6 +1006,12 @@ struct Presenting {
     compute_lists: Vec<OwnList>,
     batch: Option<Batch>,
     after: Option<After>,
+    /// The refreshes all held presents so far were held for, and the last
+    /// held `Present` the swap chain held back (its queue was full): that
+    /// count before it and when it returned, which was at a refresh
+    /// ([`Presenting::latch`]).
+    held_refreshes: u64,
+    held_back: Option<(u64, Instant)>,
 }
 
 /// `LARP_FG_ASYNC=1`: AMD's frame generation (not under its own swap
@@ -1024,16 +1030,30 @@ struct Presenting {
 /// of the next frame's lists and the graphics queue would wait for the
 /// generation as it runs it without the switch. Needs the host's compute
 /// queue to be one (`LARP_ASYNC_COMPUTE=1`: the card runs compute queues
-/// beside the 3D engine), and no held presents. Off by default.
+/// beside the 3D engine). Off by default.
+///
+/// With held presents ([`presents_held`]) the display is the title's
+/// clock: its present returns from the last held `Present` of the frame,
+/// which the swap chain lets go at a refresh, every frame's worth of
+/// refreshes, however unevenly the title came to it (measured at 30 a
+/// second: it comes with a spread of 2 to 8 ms, and leaves with 0.1).
+/// With the pictures presented later by [`pacer`] the title's present
+/// returned at once and its frame times were as uneven as it came (95th
+/// percentile 33.4 ms to 41). So there the title's present waits for the
+/// refresh its own held presents would have returned at
+/// ([`Presenting::latch`]): one frame's refreshes after the pacer's last
+/// held `Present` of the frame before returned, if the swap chain held
+/// that one back. If it did not, the title is behind the display (the
+/// card is at its limit): nothing waits, as without the switch, and the
+/// generation runs beside the title's next frame.
 pub(crate) fn fg_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_FG_ASYNC").is_ok_and(|v| v.trim() == "1");
-        // Not with held presents ([`presents_held`]): there the display's refreshes cap the title, so
-        // there is nothing to gain, and measured, with the pictures sent by the pacer the title's own
-        // frame times went uneven (95th percentile 33.4 ms to 41 at 30 a second) though the pictures
-        // reached the screen evenly.
-        let on = asked && crate::queues::async_compute() && !crate::fsrfg::proxy_asked() && !presents_held();
+        // With held presents ([`presents_held`]) too, unless `LARP_FG_ASYNC_HELD=0`: there the title's
+        // present waits as it did in its own held presents ([`Presenting::latch`]).
+        let held_too = !std::env::var("LARP_FG_ASYNC_HELD").is_ok_and(|v| v.trim() == "0");
+        let on = asked && crate::queues::async_compute() && !crate::fsrfg::proxy_asked() && (!presents_held() || held_too);
         if on {
             tracing::info!(
                 lists = async_lists(),
@@ -1046,7 +1066,8 @@ pub(crate) fn fg_async() -> bool {
         } else if asked {
             tracing::info!(
                 "frame generation: LARP_FG_ASYNC=1 asked but off: it needs the compute queue (LARP_ASYNC_COMPUTE=1) \
-                 no swap chain of AMD's (LARP_FSR_FG_PROXY) and no held presents (LARP_FG_SYNC_INTERVAL)"
+                 and no swap chain of AMD's (LARP_FSR_FG_PROXY); with held presents (LARP_FG_SYNC_INTERVAL) it is \
+                 off with LARP_FG_ASYNC_HELD=0"
             );
         }
         on
@@ -1075,6 +1096,35 @@ fn async_delay() -> Duration {
 fn async_lists() -> u32 {
     static LISTS: OnceLock<u32> = OnceLock::new();
     *LISTS.get_or_init(|| std::env::var("LARP_FG_ASYNC_LISTS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(80).max(1))
+}
+
+/// `LARP_FG_TRACE=1`: the times of the presenting side's steps (the title's
+/// present, the pacer's sends, each `Present`), the last 160 written out
+/// every 5 s.
+fn trace(what: &'static str, n: u32) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_FG_TRACE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    static EVENTS: Mutex<(Vec<(Instant, &'static str, u32)>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+    let now = Instant::now();
+    let mut held = held(&EVENTS);
+    held.0.push((now, what, n));
+    let since = *held.1.get_or_insert(now);
+    if now.duration_since(since) < Duration::from_secs(5) || what != "T>" {
+        return;
+    }
+    held.1 = Some(now);
+    let events = std::mem::take(&mut held.0);
+    drop(held);
+    let from = events.len().saturating_sub(160);
+    let start = events[from].0;
+    let mut line = String::new();
+    for (at, what, n) in &events[from..] {
+        use std::fmt::Write;
+        let _ = write!(line, "{:.1}{what}{n} ", at.duration_since(start).as_secs_f64() * 1e3);
+    }
+    tracing::info!("frame generation trace: {line}");
 }
 
 /// The lists the title has sent to the graphics queue since its last
@@ -1154,6 +1204,8 @@ impl Presenting {
             refresh: None,
             held: 0,
             blocked: Duration::ZERO,
+            held_refreshes: 0,
+            held_back: None,
             own: Duration::from_micros(33_333),
             fewer: 0,
             compute_queue: if fg_async() { compute_queue(host) } else { None },
@@ -1350,6 +1402,7 @@ impl Presenting {
     /// after it.
     fn send_async(&mut self, host: &Host, show: bool, why: usize) {
         let Some(b) = self.batch.take() else { return };
+        trace("A", why as u32);
         ASYNC_WANT.store(0, Relaxed);
         let Some((_, fence)) = self.compute_queue.as_ref() else { return };
         ASYNC_COUNTS[0].fetch_add(1, Relaxed);
@@ -1359,10 +1412,15 @@ impl Presenting {
         if show {
             match b.held {
                 Some(n) => {
+                    let blocked = self.blocked;
                     for k in 0..b.each {
                         self.show_held(host, Shown::Generated(k as usize), n);
                     }
                     self.show_held(host, Shown::Kept, n);
+                    if why != ASYNC_BY_PRESENT {
+                        // The pacer's presents hold back the pacer, not the title.
+                        self.blocked = blocked;
+                    }
                 }
                 None => {
                     self.show(host, Shown::Generated(0));
@@ -1481,9 +1539,18 @@ impl Presenting {
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let started = Instant::now();
         crate::cardzones::event(crate::queues::GRAPHICS, || format!("frame generation: Present({sync}) begins"));
+        trace("S>", sync);
         crate::host::presented(unsafe { self.swap_chain.Present(sync, flags) });
+        trace("S<", sync);
         crate::cardzones::event(crate::queues::GRAPHICS, || "frame generation: Present returned".to_owned());
-        self.blocked += started.elapsed();
+        let took = started.elapsed();
+        self.blocked += took;
+        if sync > 0 {
+            if took >= HELD_BACK {
+                self.held_back = Some((self.held_refreshes, Instant::now()));
+            }
+            self.held_refreshes += u64::from(sync);
+        }
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
     }
@@ -1506,7 +1573,9 @@ impl Presenting {
         let now = Instant::now();
         let mut held = held(&SEEN);
         let s = held.get_or_insert_with(|| Seen { last: None, counts: [0; 9], logged: now });
-        let here = (stats.PresentCount, stats.SyncRefreshCount);
+        // The refresh the last present displayed came on at (`SyncRefreshCount` is the refresh the
+        // statistics were taken at: of two presents it told how far apart they were read).
+        let here = (stats.PresentCount, stats.PresentRefreshCount);
         if let Some((count, refresh)) = s.last
             && here.0 == count.wrapping_add(1)
         {
@@ -1539,15 +1608,7 @@ impl Presenting {
         if setting != AUTO {
             return setting;
         }
-        let now = Instant::now();
-        if self.refresh.is_none_or(|(at, _)| now.duration_since(at) > Duration::from_secs(2)) {
-            let hz = refresh_hz(&self.swap_chain).unwrap_or(60.0);
-            if self.refresh.is_none_or(|(_, was)| was != hz) {
-                tracing::info!(hz, "frame generation: the display's refresh rate");
-            }
-            self.refresh = Some((now, hz));
-        }
-        let hz = self.refresh.map_or(60.0, |(_, hz)| hz);
+        let hz = self.hz();
         let wanted = hz * self.own.as_secs_f64() / f64::from(each + 1);
         let n = (wanted - 0.15).ceil().clamp(1.0, 8.0) as u32;
         self.fewer = if n < self.held { self.fewer + 1 } else { 0 };
@@ -1564,6 +1625,50 @@ impl Presenting {
             self.fewer = 0;
         }
         self.held
+    }
+
+    /// The display's refresh rate, read every 2 s.
+    fn hz(&mut self) -> f64 {
+        let now = Instant::now();
+        if self.refresh.is_none_or(|(at, _)| now.duration_since(at) > Duration::from_secs(2)) {
+            let hz = refresh_hz(&self.swap_chain).unwrap_or(60.0);
+            if self.refresh.is_none_or(|(_, was)| was != hz) {
+                tracing::info!(hz, "frame generation: the display's refresh rate");
+            }
+            self.refresh = Some((now, hz));
+        }
+        self.refresh.map_or(60.0, |(_, hz)| hz)
+    }
+
+    /// With [`fg_async`] and held presents: until when the title's present
+    /// of a frame of `each` generated pictures, each held for `refreshes`,
+    /// waits: when the swap chain would let the last held `Present` of
+    /// this frame go, were it made now, as without the switch. A `Present`
+    /// it holds back (its queue is full) it lets go at a refresh, and each
+    /// one after it as many refreshes later as those between them are held
+    /// for, while its queue does not run empty: so from the last one held
+    /// back (`held_back`; of the pacer's, which are made later but are let
+    /// go at the same refreshes), the time of this frame's last by the
+    /// refreshes between them. None if that has passed (the title is
+    /// behind the display: the card or a processor is at its limit, and
+    /// nothing waits, as without the switch), or if none was held back in
+    /// the last second (the display's rate is known to a thousandth only).
+    fn latch(&mut self, each: u32, refreshes: u32) -> Option<Instant> {
+        let (before, at) = self.held_back?;
+        let now = Instant::now();
+        if now.duration_since(at) > Duration::from_secs(1) {
+            return None;
+        }
+        let refreshes = refreshes.max(1);
+        // The frame's presents are held for this in all; the last one
+        // ([`Presenting::show_held`]) for what four at a time leave.
+        let last = (refreshes - 1) % 4 + 1;
+        let frame = u64::from((each + 1) * refreshes);
+        let between = (self.held_refreshes + frame - u64::from(last)).saturating_sub(before);
+        let hz = self.hz();
+        let until = at + Duration::from_secs_f64(between as f64 / hz);
+        // Never longer than a frame's refreshes and one: a count gone wrong holds nothing up.
+        (until > now && until < now + Duration::from_secs_f64((frame + 1) as f64 / hz)).then_some(until)
     }
 
     /// Shows `shown` held on the screen for `refreshes` of the display's
@@ -1951,7 +2056,9 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    trace("T>", 0);
     let mut presenting = held(&PRESENTING);
+    trace("T+", 0);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2257,8 +2364,11 @@ pub(crate) fn present(
         // The pictures later ([`fg_async`]), behind a wait for the
         // generation: the pacer's. Held: all then, in order; else the
         // generated one then and the title's own a step after it.
+        let mut until = None;
         if presents_held() {
-            batch.held = Some(p.held_for(each));
+            let refreshes = p.held_for(each);
+            batch.held = Some(refreshes);
+            until = p.latch(each, refreshes);
         }
         ASYNC_SENT.store(0, Relaxed);
         ASYNC_REACHED.store(false, Relaxed);
@@ -2272,8 +2382,25 @@ pub(crate) fn present(
         // until the next present.
         crate::hudless::held_by_generation(hudless.as_ref());
         p.batch = Some(batch);
+        if let Some(until) = until {
+            // As a held present's time: not the title's own frame.
+            p.blocked += until.saturating_duration_since(Instant::now());
+        }
         drop(presenting);
         WAITING.notify_one();
+        if let Some(until) = until {
+            // Not under the lock: the pacer presents meanwhile.
+            let _zone = larp_tracy::zone!("frame generation: the title's present waits for the display");
+            let started = Instant::now();
+            // Slept to 300 us short of it (a sleep ends a little late), the rest polled.
+            std::thread::sleep(until.saturating_duration_since(started).saturating_sub(Duration::from_micros(300)));
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            trace("T<", 2);
+        } else {
+            trace("T<", 0);
+        }
         return true;
     }
     if presents_held() {
@@ -2283,6 +2410,7 @@ pub(crate) fn present(
             p.show_held(host, Shown::Generated(k as usize), n);
         }
         p.show_held(host, Shown::Kept, n);
+        trace("T<", 1);
         return true;
     }
     p.show(host, Shown::Generated(0));
@@ -2389,6 +2517,11 @@ fn async_report() {
         most as f64 / 1e3,
     );
 }
+
+/// A held `Present` that took this long was held back by the swap chain
+/// (its queue was full) and returned at a refresh; one that found room
+/// returns in some 0.1 ms.
+const HELD_BACK: Duration = Duration::from_micros(500);
 
 /// [`sync_interval`]'s value for `auto`.
 const AUTO: u32 = u32::MAX;
