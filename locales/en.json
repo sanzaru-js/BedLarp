@@ -61,6 +61,7 @@
     "perf.title_own": "the title's own",
     "perf.unnamed_vram": "named by no pool",
     "perf.upscaler": "upscaler",
+    "perf.version": "version",
     "pool.alias_pool": "alias pool, shared",
     "pool.bind": "bind scratch, tables",
     "pool.copies": "title memory copies",

@@ -61,6 +61,7 @@
     "perf.title_own": "遊戲內建",
     "perf.unnamed_vram": "未歸屬視訊記憶體",
     "perf.upscaler": "超解析度",
+    "perf.version": "版本",
     "pool.alias_pool": "別名池/共享",
     "pool.bind": "繫結暫存/表",
     "pool.copies": "遊戲記憶體複製",
