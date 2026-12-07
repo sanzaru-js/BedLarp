@@ -1212,7 +1212,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
     // themselves where reached).
     let onward = |from: usize, walls: &[(usize, usize)]| -> Vec<bool> {
         let mut seen = vec![false; n];
-        let mut stack = p.blocks[from].exit.successors();
+        let mut stack = p.blocks[from].exit.successors().to_vec();
         while let Some(x) = stack.pop() {
             if !std::mem::replace(&mut seen[x], true) && !walls.iter().any(|w| w.0 == x) {
                 stack.extend(p.blocks[x].exit.successors());
@@ -6038,7 +6038,7 @@ impl<'a> Lower<'a> {
         meets.iter().all(|&m| {
             // in a loop of the region: the meeting's block reaches itself
             let mut seen = vec![false; n];
-            let mut stack = p.blocks[m].exit.successors();
+            let mut stack = p.blocks[m].exit.successors().to_vec();
             while let Some(x) = stack.pop() {
                 if x == m {
                     return false;
