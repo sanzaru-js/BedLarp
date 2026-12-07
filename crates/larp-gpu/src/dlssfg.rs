@@ -79,12 +79,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
@@ -93,6 +93,21 @@ use windows::core::Interface;
 
 use crate::dlss::{Map, Params, succeeded};
 use crate::host::{Host, HostList, transition};
+
+/// A compute queue of frame generation's own and the fence signalled
+/// behind its lists ([`fg_async`]).
+fn compute_queue(host: &Host) -> Option<(ID3D12CommandQueue, ID3D12Fence)> {
+    // SAFETY: plain object creation.
+    unsafe {
+        let queue: ID3D12CommandQueue = host
+            .device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
+            .inspect_err(|e| tracing::warn!(error = %e, "frame generation: no compute queue of its own; it stays on the graphics queue"))
+            .ok()?;
+        let fence = host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        Some((queue, fence))
+    }
+}
 use crate::object::This;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
@@ -484,7 +499,13 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Two sets with [`fg_async`], taken in turn by the dispatches: the
+/// generation of a frame reads its set on the compute queue while the next
+/// frame's dispatch, on the title's lists, copies into the other. The set
+/// is written again by the dispatch after that, whose list the title
+/// submits after the next present, which waits for the generation
+/// ([`Presenting::catch_up`]).
+static COPIES: Mutex<[Option<Arc<InputCopies>>; 2]> = Mutex::new([None, None]);
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -548,7 +569,8 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
+    let mut sets = held(&COPIES);
+    let slot = &mut sets[if fg_async() { (COPIED.load(Relaxed) & 1) as usize } else { 0 }];
     if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
@@ -804,6 +826,33 @@ struct OwnList {
     sent: u64,
 }
 
+/// What a generation on the compute queue left for the next list of ours
+/// on the graphics queue to do first (a compute list takes no barrier to
+/// or from a state of the pixel stage): our pictures and the colour
+/// without the interface back to their states of rest.
+struct After {
+    pictures: Arc<Pictures>,
+    hudless: Option<ID3D12Resource>,
+}
+
+/// A frame's generation on a compute queue (`LARP_FG_ASYNC=1`,
+/// [`fg_async`]), from the title's present until its pictures are shown.
+struct Batch {
+    /// Our compute fence's value behind it.
+    value: u64,
+    /// The title's present, and when its pictures are sent at the latest.
+    at: Instant,
+    due: Instant,
+    /// Presented held for this many refreshes ([`presents_held`]); none:
+    /// the generated picture then, the title's own this long after it.
+    held: Option<u32>,
+    step: Duration,
+    each: u32,
+    after: After,
+    /// What the list names, until it has run.
+    keep: Box<dyn std::any::Any + Send>,
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
@@ -946,7 +995,126 @@ struct Presenting {
     own: Duration,
     /// Title frames in a row that wanted fewer refreshes each.
     fewer: u32,
+    /// With [`fg_async`]: a compute queue of our own (the host's carries
+    /// the title's compute lists, which wait for its graphics lists: a
+    /// list of ours there ran most of a frame late), the fence signalled
+    /// behind our lists on it, its last value, those lists, the generation
+    /// whose pictures are not sent yet and what the last one left to do
+    /// ([`After`]).
+    compute_queue: Option<(ID3D12CommandQueue, ID3D12Fence)>,
+    compute_sent: u64,
+    compute_lists: Vec<OwnList>,
+    batch: Option<Batch>,
+    after: Option<After>,
 }
+
+/// `LARP_FG_ASYNC=1`: AMD's frame generation (not under its own swap
+/// chain) is recorded into a compute list and runs on a compute queue of
+/// our own, beside the graphics queue's lists of the title's next frame,
+/// instead of ahead of them on the graphics queue. At the title's present
+/// a list on the graphics queue copies the title's picture and takes our
+/// textures to the states the generation reads and writes them in; the
+/// compute queue waits for it and runs the generation. Its pictures go to
+/// the graphics queue later, behind a wait of that queue for the
+/// generation ([`pacer`] sends them): once the generation has run (the
+/// card was not behind the title: nothing is held back), or once the
+/// title has sent [`async_lists`] lists of its next frame to the graphics
+/// queue, which the card runs beside the generation, or [`async_delay`]
+/// after the present at the latest. Sent at once they would stand ahead
+/// of the next frame's lists and the graphics queue would wait for the
+/// generation as it runs it without the switch. Needs the host's compute
+/// queue to be one (`LARP_ASYNC_COMPUTE=1`: the card runs compute queues
+/// beside the 3D engine), and no held presents. Off by default.
+pub(crate) fn fg_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_FG_ASYNC").is_ok_and(|v| v.trim() == "1");
+        // Not with held presents ([`presents_held`]): there the display's refreshes cap the title, so
+        // there is nothing to gain, and measured, with the pictures sent by the pacer the title's own
+        // frame times went uneven (95th percentile 33.4 ms to 41 at 30 a second) though the pictures
+        // reached the screen evenly.
+        let on = asked && crate::queues::async_compute() && !crate::fsrfg::proxy_asked() && !presents_held();
+        if on {
+            tracing::info!(
+                lists = async_lists(),
+                delay_us = async_delay().as_micros() as u64,
+                "frame generation: FSR's generation runs on a compute queue of its own, beside the title's next \
+                 frame; its pictures are sent once it has run, or behind this many lists of the title's next \
+                 frame, or this long after the title's present (LARP_FG_ASYNC=1, LARP_FG_ASYNC_LISTS, \
+                 LARP_FG_ASYNC_DELAY_US)"
+            );
+        } else if asked {
+            tracing::info!(
+                "frame generation: LARP_FG_ASYNC=1 asked but off: it needs the compute queue (LARP_ASYNC_COMPUTE=1) \
+                 no swap chain of AMD's (LARP_FSR_FG_PROXY) and no held presents (LARP_FG_SYNC_INTERVAL)"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_FG_ASYNC_DELAY_US` (14000 unless set; 20000 at most): how long
+/// after the title's present the pictures of a generation on the compute
+/// queue go to the graphics queue at the latest.
+fn async_delay() -> Duration {
+    static DELAY: OnceLock<Duration> = OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let us = std::env::var("LARP_FG_ASYNC_DELAY_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(14_000);
+        Duration::from_micros(us.min(20_000))
+    })
+}
+
+/// `LARP_FG_ASYNC_LISTS` (80 unless set): the lists of its next frame the
+/// title sends to the graphics queue before the pictures of a generation
+/// on the compute queue go there. They are what the card runs beside the
+/// generation: the title's first lists of a frame are light (measured:
+/// some 45 lists in the first 8 ms after its present take the card 1.5 ms;
+/// the heavy ones come 14 ms after it; sent behind 40 lists or 10 ms
+/// after the present, the graphics queue still waited 2.7 ms a frame for
+/// the generation while the title drove, 1.8 with 80 and 14).
+fn async_lists() -> u32 {
+    static LISTS: OnceLock<u32> = OnceLock::new();
+    *LISTS.get_or_init(|| std::env::var("LARP_FG_ASYNC_LISTS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(80).max(1))
+}
+
+/// The lists the title has sent to the graphics queue since its last
+/// present with a generation on the compute queue; how many send that
+/// generation's pictures (0: none waits for them); whether they were
+/// reached; and the pacer's event (a handle; 0: none), set when they are
+/// and when the generation has run.
+static ASYNC_SENT: AtomicU32 = AtomicU32::new(0);
+static ASYNC_WANT: AtomicU32 = AtomicU32::new(0);
+static ASYNC_REACHED: AtomicBool = AtomicBool::new(false);
+static ASYNC_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's `lists` lists go to the graphics queue (`crate::host`).
+#[inline]
+pub(crate) fn title_lists(lists: usize) {
+    let want = ASYNC_WANT.load(Relaxed);
+    if want == 0 {
+        return;
+    }
+    if ASYNC_SENT.fetch_add(lists as u32, Relaxed) + lists as u32 >= want {
+        ASYNC_WANT.store(0, Relaxed);
+        ASYNC_REACHED.store(true, Relaxed);
+        let event = ASYNC_EVENT.load(Relaxed);
+        if event != 0 {
+            // SAFETY: the pacer's event, never closed.
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(windows::Win32::Foundation::HANDLE(event as *mut c_void)) };
+        }
+    }
+}
+
+// With [`fg_async`], since the last line about it: generations; those
+// whose pictures were sent by the title's next present, because the
+// generation had run, behind the title's lists, and at the latest time;
+// and microseconds from the title's present until they were sent (and the
+// most).
+static ASYNC_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+const ASYNC_BY_PRESENT: usize = 1;
+const ASYNC_BY_RUN: usize = 2;
+const ASYNC_BY_LISTS: usize = 3;
+const ASYNC_BY_TIME: usize = 4;
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
 // used by whoever holds the lock) and plain values.
@@ -988,6 +1156,11 @@ impl Presenting {
             blocked: Duration::ZERO,
             own: Duration::from_micros(33_333),
             fewer: 0,
+            compute_queue: if fg_async() { compute_queue(host) } else { None },
+            compute_sent: 0,
+            compute_lists: Vec::new(),
+            batch: None,
+            after: None,
         })
     }
 
@@ -1024,6 +1197,8 @@ impl Presenting {
                 }
             }
         };
+        // What a generation on the compute queue left to do, first.
+        let after = self.after.take();
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
@@ -1034,6 +1209,23 @@ impl Presenting {
                 // With LARP_CARD_TIMES: the list's time on the card, which
                 // is otherwise in the time between the queue's lists.
                 let mut timed = crate::cardzones::foreign(&own.list, name);
+                if let Some(after) = &after {
+                    let mut back: Vec<_> = after
+                        .pictures
+                        .generated
+                        .iter()
+                        .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                        .collect();
+                    back.push(transition(&after.pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST));
+                    if let Some(hudless) = &after.hudless {
+                        back.push(transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ));
+                    }
+                    own.list.ResourceBarrier(&back);
+                }
                 record(&own.list);
                 if let Some(timed) = &mut timed {
                     crate::cardzones::foreign_close(&own.list, timed);
@@ -1052,13 +1244,146 @@ impl Presenting {
             Ok(()) => {
                 self.sent += 1;
                 own.sent = self.sent;
+                if let Some(after) = after {
+                    self.retire(Box::new((after.pictures, after.hudless)));
+                }
                 true
             }
             Err(e) => {
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                // Still to do.
+                self.after = after;
                 false
             }
         }
+    }
+
+    /// With [`fg_async`]: records with `record` into a compute list of
+    /// ours whose last run has finished and sends it to our compute queue,
+    /// behind a wait of that queue for our graphics fence at `inputs`.
+    /// Ok: our compute fence's value behind it. Err: no list, or `record`
+    /// failed (its reason); nothing was sent.
+    fn run_compute(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        inputs: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let (queue, fence) = self.compute_queue.as_ref().ok_or("no compute queue")?;
+        // SAFETY: our fence.
+        let finished = unsafe { fence.GetCompletedValue() };
+        let index = match self.compute_lists.iter().position(|l| l.sent <= finished) {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<OwnList> {
+                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                        let list: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                        list.Close()?;
+                        Ok(OwnList { allocator, list, sent: 0 })
+                    })()
+                };
+                self.compute_lists.push(made.map_err(|e| format!("no compute list ({e})"))?);
+                self.compute_lists.len() - 1
+            }
+        };
+        let own = &mut self.compute_lists[index];
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open list; the list is closed before it runs, on our queue,
+        // behind the graphics queue's list that leaves its textures as it
+        // reads and writes them.
+        unsafe {
+            own.allocator.Reset().and_then(|()| own.list.Reset(&own.allocator, None)).map_err(|e| format!("a compute list's reset ({e})"))?;
+            let mut timed = crate::cardzones::foreign_on(&own.list, name, crate::queues::COMPUTE);
+            let recorded = record(&own.list);
+            if let Some(timed) = &mut timed {
+                crate::cardzones::foreign_close(&own.list, timed);
+            }
+            let value = self.compute_sent + 1;
+            let sent = recorded.and_then(|()| {
+                (|| -> windows::core::Result<()> {
+                    own.list.Close()?;
+                    let list = own.list.cast()?;
+                    queue.Wait(&self.fence, inputs)?;
+                    queue.ExecuteCommandLists(&[Some(list)]);
+                    queue.Signal(fence, value)
+                })()
+                .map_err(|e| format!("a compute list of ours did not run ({e})"))
+            });
+            match (timed, &sent) {
+                (Some(timed), Ok(())) => crate::cardzones::foreign_sent(timed, fence, value),
+                (Some(timed), Err(_)) => crate::cardzones::foreign_dropped(timed),
+                (None, _) => {}
+            }
+            sent?;
+            self.compute_sent = value;
+            own.sent = value;
+            Ok(value)
+        }
+    }
+
+    /// With [`fg_async`]: whether the pictures of the generation under way
+    /// are sent now, and why (an `ASYNC_BY_`).
+    fn async_due(&self, now: Instant) -> Option<usize> {
+        let b = self.batch.as_ref()?;
+        let (_, fence) = self.compute_queue.as_ref()?;
+        // SAFETY: our fence.
+        if unsafe { fence.GetCompletedValue() } >= b.value {
+            Some(ASYNC_BY_RUN)
+        } else if ASYNC_REACHED.load(Relaxed) {
+            Some(ASYNC_BY_LISTS)
+        } else if now >= b.due {
+            Some(ASYNC_BY_TIME)
+        } else {
+            None
+        }
+    }
+
+    /// With [`fg_async`]: the pictures of the generation under way go to
+    /// the graphics queue (shown if `show`), behind a wait of that queue
+    /// for the generation: what the title sends from here on stands behind
+    /// it too, so the next list that writes what the generation reads (our
+    /// copy of the title's next picture, a later frame's inputs) runs
+    /// after it.
+    fn send_async(&mut self, host: &Host, show: bool, why: usize) {
+        let Some(b) = self.batch.take() else { return };
+        ASYNC_WANT.store(0, Relaxed);
+        let Some((_, fence)) = self.compute_queue.as_ref() else { return };
+        ASYNC_COUNTS[0].fetch_add(1, Relaxed);
+        ASYNC_COUNTS[why].fetch_add(1, Relaxed);
+        host.wait_own(fence, b.value);
+        self.after = Some(b.after);
+        if show {
+            match b.held {
+                Some(n) => {
+                    for k in 0..b.each {
+                        self.show_held(host, Shown::Generated(k as usize), n);
+                    }
+                    self.show_held(host, Shown::Kept, n);
+                }
+                None => {
+                    self.show(host, Shown::Generated(0));
+                    // The title's own a step after it, but ahead of the
+                    // title's next present (two steps after this one).
+                    let at = (Instant::now() + b.step).min(b.at + b.step * 2 - Duration::from_millis(3).min(b.step));
+                    self.waiting.push_back((at, Shown::Kept));
+                }
+            }
+        }
+        if self.after.is_some() {
+            // Nothing was shown: the wait and what the generation left to
+            // do, in a list by themselves.
+            self.run(host, "layer: frame generation, after the generation", |_| {});
+        }
+        // Until the list behind the wait has run.
+        self.retire(b.keep);
+        let shown = b.at.elapsed().as_micros() as u64;
+        ASYNC_COUNTS[5].fetch_add(shown, Relaxed);
+        ASYNC_COUNTS[6].fetch_max(shown, Relaxed);
+        async_report();
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1256,6 +1581,9 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        // A generation on the compute queue whose pictures the pacer has
+        // not sent yet: now, first.
+        self.send_async(host, true, ASYNC_BY_PRESENT);
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1272,7 +1600,10 @@ impl Presenting {
 
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
-    fn wait(&self) {
+    fn wait(&mut self) {
+        if let Some(host) = crate::host::host() {
+            self.send_async(host, false, ASYNC_BY_PRESENT);
+        }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
@@ -1528,7 +1859,7 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    *held(&COPIES) = [None, None];
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -1719,7 +2050,34 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, "layer: frame generation, the generation", |list| {
+    // What AMD's generation is given.
+    let [right, up, forward, position] = view.axes();
+    let fsr_frame = || crate::fsrfg::Frame {
+        swap_chain,
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        picture: &pictures.kept,
+        output: &pictures.generated[0],
+        size,
+        format,
+        render: inputs.render,
+        jitter: inputs.jitter,
+        vectors_scale: inputs.vectors_scale,
+        planes: inputs.planes,
+        fov: inputs.fov,
+        frame_ms,
+        reset,
+        position,
+        up,
+        right,
+        forward,
+        hudless: hudless.as_ref(),
+    };
+    // The generation on the compute queue ([`fg_async`]): this list only
+    // copies its inputs and takes our textures to its states.
+    let asynced = fg_async() && generator == Generator::Fsr && !crate::fsrfg::proxy() && each == 1 && p.compute_queue.is_some();
+    let name = if asynced { "layer: frame generation, the generation's inputs" } else { "layer: frame generation, the generation" };
+    let ran = p.run(host, name, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -1766,6 +2124,7 @@ pub(crate) fn present(
                     )]);
                 }
                 match &feature.of {
+                    Of::Fsr(_) if asynced => {}
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
                             feature: ngx,
@@ -1787,48 +2146,62 @@ pub(crate) fn present(
                         }
                     }
                     Of::Fsr(context) => {
-                        let [right, up, forward, position] = view.axes();
-                        let frame = crate::fsrfg::Frame {
-                            swap_chain,
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
-                            output: &pictures.generated[0],
-                            size,
-                            format,
-                            render: inputs.render,
-                            jitter: inputs.jitter,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            fov: inputs.fov,
-                            frame_ms,
-                            reset,
-                            position,
-                            up,
-                            right,
-                            forward,
-                            hudless: hudless.as_ref(),
-                        };
-                        failure = context.generate(list, &frame).err();
+                        failure = context.generate(list, &fsr_frame()).err();
                     }
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
+                if !asynced {
+                    let to_show: Vec<_> = pictures
+                        .generated
+                        .iter()
+                        .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                        .collect();
+                    list.ResourceBarrier(&to_show);
+                    if let Some(hudless) = &hudless {
+                        list.ResourceBarrier(&[transition(
+                            hudless,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
                 }
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            if !(asynced && feature.is_some()) {
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            }
         }
     });
+    // The generation itself, recorded into a compute list and sent to our
+    // compute queue behind a wait for the list above ([`Presenting::run_compute`]).
+    let mut batch = None;
+    if asynced
+        && ran
+        && let Some(feature) = &feature
+        && let Of::Fsr(context) = &feature.of
+    {
+        let after = After { pictures: pictures.clone(), hudless: hudless.clone() };
+        let inputs_value = p.sent;
+        match p.run_compute(host, "layer: frame generation, the generation (its own queue)", inputs_value, |list| {
+            context.generate(list, &fsr_frame())
+        }) {
+            Ok(value) => {
+                batch = Some(Batch {
+                    value,
+                    at: now,
+                    due: now + async_delay(),
+                    held: None,
+                    step: p.interval / (each + 1) * each,
+                    each,
+                    after,
+                    keep: Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())),
+                });
+            }
+            Err(why) => {
+                // The list above left our textures in the generation's states.
+                p.after = Some(after);
+                failure = Some(why);
+            }
+        }
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -1880,6 +2253,29 @@ pub(crate) fn present(
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    if let Some(mut batch) = batch {
+        // The pictures later ([`fg_async`]), behind a wait for the
+        // generation: the pacer's. Held: all then, in order; else the
+        // generated one then and the title's own a step after it.
+        if presents_held() {
+            batch.held = Some(p.held_for(each));
+        }
+        ASYNC_SENT.store(0, Relaxed);
+        ASYNC_REACHED.store(false, Relaxed);
+        ASYNC_WANT.store(async_lists(), Relaxed);
+        let event = ASYNC_EVENT.load(Relaxed);
+        if event != 0 && let Some((_, fence)) = p.compute_queue.as_ref() {
+            // SAFETY: our fence and the pacer's event, never closed.
+            let _ = unsafe { fence.SetEventOnCompletion(batch.value, windows::Win32::Foundation::HANDLE(event as *mut c_void)) };
+        }
+        // A colour without the interface it reads is not copied into again
+        // until the next present.
+        crate::hudless::held_by_generation(hudless.as_ref());
+        p.batch = Some(batch);
+        drop(presenting);
+        WAITING.notify_one();
+        return true;
+    }
     if presents_held() {
         // The display spaces them: all now, in order.
         let n = p.held_for(each);
@@ -1970,6 +2366,30 @@ fn shown_pacing() {
     );
 }
 
+/// With [`fg_async`], every 5 s: how the generations on the compute queue went.
+fn async_report() {
+    static LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut logged = held(&LOGGED);
+    let since = *logged.get_or_insert(now);
+    if now.duration_since(since) < Duration::from_secs(5) {
+        return;
+    }
+    *logged = Some(now);
+    drop(logged);
+    let [n, by_present, by_run, by_lists, by_time, shown, most] = std::array::from_fn(|i| ASYNC_COUNTS[i].swap(0, Relaxed));
+    if n == 0 {
+        return;
+    }
+    tracing::info!(
+        "frame generation on its own compute queue: {n} generations; their pictures sent {by_run} once the \
+         generation had run, {by_lists} behind the title's first lists, {by_time} at the latest time, {by_present} by \
+         the title's next present; {:.2} ms after the title's present (most {:.1})",
+        shown as f64 / n as f64 / 1e3,
+        most as f64 / 1e3,
+    );
+}
+
 /// [`sync_interval`]'s value for `auto`.
 const AUTO: u32 = u32::MAX;
 
@@ -2031,7 +2451,13 @@ fn refresh_hz(swap_chain: &IDXGISwapChain3) -> Option<f64> {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
-    if presents_held() {
+    let asynced = fg_async();
+    // SAFETY: plain object creation; an auto-reset event, kept for the run.
+    let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
+    if asynced {
+        ASYNC_EVENT.store(event.0 as usize, Relaxed);
+    }
+    if presents_held() && !asynced {
         // Nothing waits for it: it reads what reaches the screen.
         loop {
             if let Some(p) = held(&PRESENTING).as_ref() {
@@ -2042,6 +2468,38 @@ fn pacer() {
     }
     let mut presenting = held(&PRESENTING);
     loop {
+        if asynced {
+            // A generation on the compute queue: its pictures once it has
+            // run, or the title has sent enough of its next frame, or at
+            // the latest time; waited for without the lock.
+            let held_mode = presents_held();
+            if held_mode && let Some(p) = presenting.as_ref() {
+                p.on_screen();
+            }
+            let now = Instant::now();
+            let batch = presenting.as_ref().and_then(|p| p.batch.as_ref().map(|b| (b.due, p.async_due(now))));
+            match batch {
+                Some((_, Some(why))) => {
+                    if let Some(p) = presenting.as_mut() {
+                        p.send_async(host, true, why);
+                    }
+                    continue;
+                }
+                Some((due, None)) => {
+                    drop(presenting);
+                    let most = due.saturating_duration_since(now).min(Duration::from_millis(if held_mode { 1 } else { 20 }));
+                    // SAFETY: our event.
+                    unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, most.as_millis().max(1) as u32) };
+                    presenting = held(&PRESENTING);
+                    continue;
+                }
+                None if held_mode => {
+                    presenting = WAITING.wait_timeout(presenting, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()).0;
+                    continue;
+                }
+                None => {}
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),

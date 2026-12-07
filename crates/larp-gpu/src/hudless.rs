@@ -87,6 +87,16 @@ struct HudlessTextures {
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 
+/// The texture (its address; 0: none) a generation on the compute queue
+/// reads (`crate::dlssfg::fg_async`): no copy goes into it until the next
+/// present with one names another, by when that generation has run.
+static HUD_HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// A generation on the compute queue reads `texture` from now on.
+pub(crate) fn held_by_generation(texture: Option<&ID3D12Resource>) {
+    HUD_HELD.store(texture.map_or(0, |t| t.as_raw() as usize), Ordering::Relaxed);
+}
+
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
 // none, composite draws, those after a copy in their list, draws of other
@@ -244,7 +254,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let submitted = lock(&HUD_SUBMITTED);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        at == HUD_HELD.load(Ordering::Relaxed) || pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;

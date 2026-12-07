@@ -22,6 +22,14 @@
 //! frame number, one more than the last frame's: any other step, or a
 //! reset, starts the generation anew.
 //!
+//! With `LARP_FG_ASYNC=1` (`crate::dlssfg::fg_async`) the three are
+//! recorded into a compute list instead, which runs on the compute queue
+//! beside the title's next frame once the graphics queue has copied the
+//! frame's inputs: the runtime records only compute work (AMD's own swap
+//! chain runs the same dispatch on a compute queue with its asynchronous
+//! workloads), and its inputs and output are given in states a compute
+//! list takes (a read outside the pixel stage, unordered access).
+//!
 //! The context is not thread-safe (`frame-interpolation-api.md`, "Thread
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
 //! of its presenting side.

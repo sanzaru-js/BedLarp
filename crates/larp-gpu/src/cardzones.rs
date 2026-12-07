@@ -487,6 +487,12 @@ static FOREIGN: Mutex<Vec<(Layer, windows::Win32::Graphics::Direct3D12::ID3D12Fe
 /// timestamp, under `name`. With the sums on only. [`foreign_close`] takes
 /// its last, [`foreign_sent`] keeps it until it has run.
 pub(crate) fn foreign(list: &ID3D12GraphicsCommandList, name: &'static str) -> Option<Layer> {
+    foreign_on(list, name, crate::queues::GRAPHICS)
+}
+
+/// As [`foreign`], for a list that is sent to host queue `queue` (frame
+/// generation's own on the compute queue, `LARP_FG_ASYNC=1`).
+pub(crate) fn foreign_on(list: &ID3D12GraphicsCommandList, name: &'static str, queue: usize) -> Option<Layer> {
     if !times() {
         return None;
     }
@@ -501,7 +507,7 @@ pub(crate) fn foreign(list: &ID3D12GraphicsCommandList, name: &'static str) -> O
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, true, None);
+    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, queue, true, None);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     Some(layer)
@@ -513,7 +519,7 @@ pub(crate) fn foreign(list: &ID3D12GraphicsCommandList, name: &'static str) -> O
 pub(crate) fn foreign_close(list: &ID3D12GraphicsCommandList, layer: &mut Layer) {
     close_on(list, &layer.zones);
     if let Some(host) = crate::host::host() {
-        layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+        layer.sent = Sending::now(host, layer.queue);
     }
 }
 

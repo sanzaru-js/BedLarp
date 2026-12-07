@@ -9164,6 +9164,9 @@ impl Host {
             crate::cardzones::event(queue, || format!("ExecuteCommandLists({} lists)", lists.len()));
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            if queue == crate::queues::GRAPHICS {
+                crate::dlssfg::title_lists(lists.len());
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -9204,6 +9207,9 @@ impl Host {
                 crate::cardzones::event(queue, || format!("ExecuteCommandLists({} lists, a group)", end - start));
                 // SAFETY: closed lists and our queue.
                 unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+                if queue == crate::queues::GRAPHICS {
+                    crate::dlssfg::title_lists(end - start);
+                }
             }
             crate::queues::group(queue, end > start);
             marks.push(self.signal(submitted, queue)?);
@@ -9550,6 +9556,22 @@ impl Host {
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
+    }
+
+    /// The graphics queue waits for `fence`, of a queue of frame
+    /// generation's own (`LARP_FG_ASYNC=1`, `crate::dlssfg`), to reach
+    /// `value` before it runs what is sent to it from here on.
+    pub(crate) fn wait_own(&self, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: a plain query.
+        if unsafe { fence.GetCompletedValue() } >= value {
+            return;
+        }
+        crate::cardzones::event(crate::queues::GRAPHICS, || "frame generation: Wait for its compute queue".to_owned());
+        // SAFETY: our queue and the caller's fence, at a value a queue of the caller's signals.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) } {
+            tracing::warn!(error = %e, "frame generation: the graphics queue could not be told to wait for its compute queue");
+        }
+        crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_OTHER);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
