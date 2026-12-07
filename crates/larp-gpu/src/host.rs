@@ -2149,16 +2149,19 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
-    let ok = unsafe {
-        device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
-            .is_ok()
+    let res = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
+    if let Err(e) = res {
+        return Err(windows::core::Error::new(
+            e.code(),
+            &format!("CheckFeatureSupport(D3D12_OPTIONS12) failed, so enhanced barriers could not be queried: {e}"),
+        ));
+    }
+    if !options.EnhancedBarriersSupported.as_bool() {
         return Err(windows::core::Error::new(
             DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
+            "the adapter reports D3D12_OPTIONS12.EnhancedBarriersSupported = false, which the layer requires",
         ));
     }
     device.cast::<ID3D12Device10>().map_err(|e| {
