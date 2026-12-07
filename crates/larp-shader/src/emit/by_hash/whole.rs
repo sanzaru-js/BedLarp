@@ -235,4 +235,17 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its two siblings
+    // (67353810417f6c19, 4e9b58cc637d9272): 1024 threads to a group, 896 or 928 dwords of LDS,
+    // and the lane numbering of `v_mbcnt` over the whole console wave, with masks read as data
+    // around it. Every other form leaves them at 64 lanes (their LDS accesses sit in lane
+    // branches no meeting can be placed around), which a host of 32-lane waves refuses
+    // (E_INVALIDARG on an RTX 5060 Ti, "Shader wants wave lane count of 64 but maximum wave
+    // lane count for device is 32"): the dispatch is dropped every frame and the sun's direct
+    // light is missing, the scene looking overcast (iceboerg00/larp-amd#177). With two console
+    // lanes per host thread each host wave is a console wave, and the sun comes back (the
+    // opening's cell, the boat at sea).
+    (0xeae3498e6553afa8, Rule::LanePairs),
+    (0x67353810417f6c19, Rule::LanePairs),
+    (0x4e9b58cc637d9272, Rule::LanePairs),
 ]

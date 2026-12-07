@@ -177,11 +177,15 @@ impl Module {
     /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
     /// found. In the entry block, which every thread runs.
     pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // (no group memory but the counter's)
-        let own = counter.map(|c| c.0);
-        if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
+        // (group memory, address space 3: each lane of the thread reads and writes it for
+        // itself, in lane order, as the console wave's lanes do at one instruction; nothing
+        // else that is not a constant)
+        if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && self.globals[g].space != 3) {
             return Err(MEMORY);
         }
+        let group_memory = |m: &Module, ptr: V| {
+            matches!(m.types[m.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3))
+        };
         let (rpo, preds, _) = self.analyze();
         let n = self.blocks.len();
         let count = self.insts.len();
@@ -294,8 +298,11 @@ impl Module {
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
-                if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
-                    return Err(MEMORY);
+                match inst.op {
+                    Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) if !group_memory(self, ptr) => {
+                        return Err(MEMORY);
+                    }
+                    _ => {}
                 }
                 let Some(code) = self.dx_code(i) else { continue };
                 // (whatever else asks which lanes run it)
@@ -306,7 +313,10 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER => return Err(MEMORY),
+                    // (a group barrier where the wave is together: every thread meets it as
+                    // often, once per lane; never inside a per-lane branch)
+                    BARRIER if head[b].is_some() => return Err(IN_REGION),
+                    BARRIER => {}
                     THREAD_ID | THREAD_ID_IN_GROUP | WAVE_IS_FIRST_LANE | WAVE_LANE_COUNT | WAVE_ALL_EQUAL | QUAD_READ_AT
                     | QUAD_OP | WAVE_ALL_BIT_COUNT | WAVE_PREFIX_BIT_COUNT => return Err(NOT_KNOWN),
                     WAVE_ANY | WAVE_ALL | WAVE_BALLOT | WAVE_READ_AT | WAVE_READ_FIRST | WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT

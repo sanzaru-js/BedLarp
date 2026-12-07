@@ -1067,9 +1067,11 @@ fn corner_index_mask() -> u32 {
 /// `n + 32` of a console wave: a host wave of 32 holds all 64, and a ballot, a reduction, a
 /// first-lane read is the console wave's without anything crossing between host waves.
 ///
-/// For a thread group of whole console waves that uses no group memory (the console waves of
-/// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// For a thread group of whole console waves (each is a host wave of the group's
+/// `threads / 2` host threads). Group memory is read and written by each of a thread's two
+/// lanes for itself, first lane first, as the console wave's lanes do at one instruction;
+/// the group's barriers are met by every host thread as often as by every console thread
+/// (none inside a per-lane branch: the rewrite refuses those).
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
