@@ -340,8 +340,11 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
-    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    // Digital only: a drifting stick or trigger does not keep the title from
+    // its input after the menu closes (larpcity #1254).
+    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    if menu::input_with_state(held, pad_buttons, &raw_vks) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)

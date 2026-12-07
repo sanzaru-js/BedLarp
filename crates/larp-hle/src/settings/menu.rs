@@ -55,13 +55,50 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and the title gets nothing until what was held at the close
+    /// is let go, or for [`SWALLOW_MAX`] at most ([`Swallow`]).
+    swallow: Option<Swallow>,
+    /// The pads' buttons and the keys down at the last poll (for the
+    /// [`Swallow`] a close starts).
+    last_buttons: u32,
+    last_vks: Vec<u8>,
     /// A line for the next panel (a refused change).
     note: Option<String>,
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+
+/// The longest the title is kept from its input after the menu closes.
+pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
+
+/// Tracks every digital input held when closing the F10 menu so held
+/// keys/buttons are swallowed until released or [`SWALLOW_MAX`] elapses.
+/// Analog stick/trigger drift or unrelated inputs pressed after close cannot
+/// hold input blocked (larpcity #1254).
+#[derive(Clone, Debug)]
+pub(crate) struct Swallow {
+    actions: u32,
+    pad_buttons: u32,
+    vks: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Swallow {
+    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+        Self { actions, pad_buttons, vks: raw_vks.to_vec(), deadline: now + SWALLOW_MAX }
+    }
+
+    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+        (held & self.actions) != 0 || (pad_buttons & self.pad_buttons) != 0 || self.vks.iter().any(|vk| raw_vks.contains(vk))
+    }
+
+    pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
+        self.any_held(held, pad_buttons, raw_vks)
+    }
+}
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -85,15 +122,18 @@ pub fn is_open() -> bool {
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
-/// input from this poll.
-pub fn input(held: u32, anything: bool) -> bool {
+/// `pad_buttons`, the pads' digital buttons down, and `raw_vks`, the keys
+/// down. True if the title is to get no input from this poll.
+pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    s.menu.last_buttons = pad_buttons;
+    s.menu.last_vks.clear();
+    s.menu.last_vks.extend_from_slice(raw_vks);
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -108,16 +148,16 @@ pub fn input(held: u32, anything: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
+        if s.menu.swallow.as_ref().is_some_and(|sw| sw.active(held, pad_buttons, raw_vks, Instant::now())) {
             return true;
         }
-        s.menu.swallow = false;
+        s.menu.swallow = None;
         return false;
     }
     let now = Instant::now();
@@ -148,7 +188,7 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Swallow::start(s.menu.held, s.menu.last_buttons, &s.menu.last_vks, Instant::now()));
     overlay::hide();
 }
 
@@ -473,4 +513,24 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::*;
+
+    #[test]
+    fn the_close_swallow_lasts_while_its_inputs_are_held_and_no_longer_than_its_cap() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // Closed with F10 down and the pad's B button down.
+        let sw = Swallow::start(TOGGLE, 0x2, &[0x79], t0);
+        assert!(sw.active(TOGGLE, 0, &[0x79], t1));
+        assert!(sw.active(0, 0x2, &[], t1));
+        // Released, or something else pressed after the close: not swallowed.
+        assert!(!sw.active(0, 0, &[], t1));
+        assert!(!sw.active(UP, 0x1, &[0x57], t1));
+        // Still held at the cap: let go all the same.
+        assert!(!sw.active(TOGGLE, 0x2, &[0x79], t0 + SWALLOW_MAX));
+    }
 }
