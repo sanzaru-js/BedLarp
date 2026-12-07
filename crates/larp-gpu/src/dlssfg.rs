@@ -898,6 +898,20 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The sync interval of the next present (0: at once).
+    hold: u32,
+    /// The display's refresh rate and when it was read ([`refresh_hz`]).
+    refresh: Option<(Instant, f64)>,
+    /// The refreshes each picture is held for under `auto` (0: not yet).
+    held: u32,
+    /// Time spent in our presents since the title's last present: the
+    /// display holding them back, not the title's own frame.
+    blocked: Duration,
+    /// The title's own frame time: between its presents, less `blocked`
+    /// (averaged as `interval`).
+    own: Duration,
+    /// Title frames in a row that wanted fewer refreshes each.
+    fewer: u32,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -934,6 +948,12 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            hold: 0,
+            refresh: None,
+            held: 0,
+            blocked: Duration::ZERO,
+            own: Duration::from_micros(33_333),
+            fewer: 0,
         })
     }
 
@@ -1077,12 +1097,112 @@ impl Presenting {
         }
     }
 
-    fn present(&self) {
+    fn present(&mut self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        // `LARP_FG_SYNC_INTERVAL=<n>` (0, the default: at once): each picture
+        // held for n of the display's refreshes, so the pictures reach the
+        // screen on its refreshes at even steps (5 on a 300 Hz display, 2 on a 120 Hz one, with
+        // the title at 30 and one generated: 60 even pictures a second)
+        // instead of at the pacer's times, which land between refreshes.
+        let sync = self.hold;
+        // Tearing is not allowed with a sync interval.
+        let flags = if sync > 0 { windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0) } else { crate::host::present_flags() };
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let started = Instant::now();
+        crate::host::presented(unsafe { self.swap_chain.Present(sync, flags) });
+        self.blocked += started.elapsed();
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
+    }
+
+    /// How long the pictures stay on the screen, from the swap chain's
+    /// statistics: of two presents displayed one after the other, the
+    /// display's refreshes between them; logged every 5 s.
+    fn on_screen(&self) {
+        struct Seen {
+            last: Option<(u32, u32)>,
+            counts: [u32; 9],
+            logged: Instant,
+        }
+        static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+        let mut stats = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        // SAFETY: our swap chain; it writes the statistics.
+        if unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_err() {
+            return;
+        }
+        let now = Instant::now();
+        let mut held = held(&SEEN);
+        let s = held.get_or_insert_with(|| Seen { last: None, counts: [0; 9], logged: now });
+        let here = (stats.PresentCount, stats.SyncRefreshCount);
+        if let Some((count, refresh)) = s.last
+            && here.0 == count.wrapping_add(1)
+        {
+            let refreshes = here.1.wrapping_sub(refresh).min(8) as usize;
+            s.counts[refreshes] += 1;
+        }
+        if s.last.is_none_or(|l| l.0 != here.0) {
+            s.last = Some(here);
+        }
+        if now.duration_since(s.logged) >= Duration::from_secs(5) {
+            s.logged = now;
+            let counts = std::mem::take(&mut s.counts);
+            if counts.iter().sum::<u32>() > 0 {
+                tracing::info!(
+                    "frame generation: on the screen, refreshes each picture stayed (0..8+): {:?}",
+                    counts
+                );
+            }
+        }
+    }
+
+    /// The refreshes each picture of a frame of `each` generated ones is
+    /// held for on the screen ([`sync_interval`]). Under `auto`: the
+    /// title's own frame time (less the time our presents held it back,
+    /// else the hold would measure itself) in refreshes, shared out and
+    /// rounded up: raised at once, lowered only after 90 frames in a row
+    /// want it (30 at 300 Hz: 5 each).
+    fn held_for(&mut self, each: u32) -> u32 {
+        let setting = sync_interval();
+        if setting != AUTO {
+            return setting;
+        }
+        let now = Instant::now();
+        if self.refresh.is_none_or(|(at, _)| now.duration_since(at) > Duration::from_secs(2)) {
+            let hz = refresh_hz(&self.swap_chain).unwrap_or(60.0);
+            if self.refresh.is_none_or(|(_, was)| was != hz) {
+                tracing::info!(hz, "frame generation: the display's refresh rate");
+            }
+            self.refresh = Some((now, hz));
+        }
+        let hz = self.refresh.map_or(60.0, |(_, hz)| hz);
+        let wanted = hz * self.own.as_secs_f64() / f64::from(each + 1);
+        let n = (wanted - 0.15).ceil().clamp(1.0, 8.0) as u32;
+        self.fewer = if n < self.held { self.fewer + 1 } else { 0 };
+        if self.held == 0 || n > self.held || self.fewer >= 90 {
+            if n != self.held {
+                tracing::info!(
+                    hz,
+                    title_ms = self.own.as_secs_f64() * 1e3,
+                    refreshes_each = n,
+                    "frame generation: each picture held on the screen for this many refreshes"
+                );
+            }
+            self.held = n;
+            self.fewer = 0;
+        }
+        self.held
+    }
+
+    /// Shows `shown` held on the screen for `refreshes` of the display's
+    /// refreshes: presented again for what is over 4.
+    fn show_held(&mut self, host: &Host, shown: Shown, refreshes: u32) {
+        let mut left = refreshes.max(1);
+        while left > 0 {
+            self.hold = left.min(4);
+            left -= self.hold;
+            self.show(host, shown);
+        }
+        self.hold = 0;
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1474,7 +1594,10 @@ pub(crate) fn present(
         // not double the next frame's steps.
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
         p.interval = (p.interval + step) / 2;
+        let own = p.step.saturating_sub(p.blocked).clamp(Duration::from_millis(4), Duration::from_millis(100));
+        p.own = (p.own + own) / 2;
     }
+    p.blocked = Duration::ZERO;
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -1709,6 +1832,15 @@ pub(crate) fn present(
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    if presents_held() {
+        // The display spaces them: all now, in order.
+        let n = p.held_for(each);
+        for k in 0..each {
+            p.show_held(host, Shown::Generated(k as usize), n);
+        }
+        p.show_held(host, Shown::Kept, n);
+        return true;
+    }
     p.show(host, Shown::Generated(0));
     let step = p.interval / (each + 1);
     for k in 1..each {
@@ -1790,10 +1922,76 @@ fn shown_pacing() {
     );
 }
 
+/// [`sync_interval`]'s value for `auto`.
+const AUTO: u32 = u32::MAX;
+
+/// `LARP_FG_SYNC_INTERVAL`: `auto`, or `<n>` (1 to 8); unset or 0: off.
+/// Every picture is held on the screen for n of the display's refreshes,
+/// and all of a title frame's pictures are presented at once, at the
+/// title's present, so the display spaces them, not the pacer: a present
+/// the pacer makes later goes onto the graphics queue behind the title's
+/// next frame and reaches the screen late. A picture held for more than 4
+/// refreshes (DXGI's most for one present) is presented again for the rest.
+/// `auto`: n from the refresh rate of the display the window is on and the
+/// title's frame time ([`Presenting::held_for`]): with the title at 30 and
+/// one generated, 5 at 300 Hz, 4 at 240 Hz, 2 at 120 Hz.
+fn sync_interval() -> u32 {
+    static SYNC: OnceLock<u32> = OnceLock::new();
+    *SYNC.get_or_init(|| {
+        let v = std::env::var("LARP_FG_SYNC_INTERVAL").unwrap_or_default();
+        let n = if v.trim().eq_ignore_ascii_case("auto") { AUTO } else { v.trim().parse::<u32>().unwrap_or(0).min(8) };
+        if n > 0 {
+            tracing::info!(
+                setting = v.trim(),
+                "frame generation: a frame's pictures presented together, spaced by the display (LARP_FG_SYNC_INTERVAL)"
+            );
+        }
+        n
+    })
+}
+
+/// Whether frame generation presents a frame's pictures together, held by
+/// the display ([`sync_interval`]).
+pub(crate) fn presents_held() -> bool {
+    sync_interval() != 0
+}
+
+/// The refresh rate of the display `swap_chain`'s window is on, in Hz.
+fn refresh_hz(swap_chain: &IDXGISwapChain3) -> Option<f64> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MONITORINFOEXW, MonitorFromWindow,
+    };
+    // SAFETY: our swap chain; plain queries that write the structures given.
+    unsafe {
+        let hwnd = swap_chain.GetHwnd().ok()?;
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, std::ptr::from_mut(&mut info).cast::<MONITORINFO>()).as_bool() {
+            return None;
+        }
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !EnumDisplaySettingsW(windows::core::PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            return None;
+        }
+        (mode.dmDisplayFrequency > 1).then(|| f64::from(mode.dmDisplayFrequency))
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    if presents_held() {
+        // Nothing waits for it: it reads what reaches the screen.
+        loop {
+            if let Some(p) = held(&PRESENTING).as_ref() {
+                p.on_screen();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     let mut presenting = held(&PRESENTING);
     loop {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));

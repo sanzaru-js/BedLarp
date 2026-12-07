@@ -12885,7 +12885,13 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: 2, or 4 where frame generation presents a frame's
+/// pictures together, held by the display (`crate::dlssfg::presents_held`):
+/// the pictures queued at once each need a buffer, and a list that writes a
+/// buffer still queued waits on the graphics queue.
+fn buffers() -> u32 {
+    if crate::dlssfg::presents_held() { 4 } else { 2 }
+}
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -13512,7 +13518,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13736,7 +13742,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
