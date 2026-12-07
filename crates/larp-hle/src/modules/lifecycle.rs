@@ -355,11 +355,20 @@ pub fn wait_for_previous() {
     }
 }
 
+/// The process's exit code when the title ends ([`end`]): 0 unless set
+/// (`crate::bench`: 3 for a failed run).
+static EXIT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the code the process ends with.
+pub(crate) fn set_exit_code(code: u32) {
+    EXIT_CODE.store(code, Ordering::SeqCst);
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), EXIT_CODE.load(Ordering::SeqCst)) };
 }
 
 pub(crate) fn module() -> HleModule {

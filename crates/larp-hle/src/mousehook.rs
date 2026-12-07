@@ -320,6 +320,18 @@ pub fn menu_or_paused_cause() -> Option<&'static str> {
     None
 }
 
+/// Whether the title is paused or at its front end, by its own pause
+/// bytes alone (the noclip, `crate::noclip`, holds still then): the
+/// first that is set, or `None`.
+///
+/// # Safety
+/// `base` must be the mapped image of this build.
+pub(crate) unsafe fn paused_at(base: usize) -> Option<&'static str> {
+    let flags = [(UI_FRONTEND_ACTIVE, "frontend"), (USER_PAUSE, "user_pause"), (MENU_PAUSE, "menu_pause"), (SYS_PAUSE, "sys_pause")];
+    // SAFETY: the caller's; the RVAs lie in the build's `.data`.
+    flags.into_iter().find(|&(at, _)| unsafe { *((base + at) as *const u8) } != 0).map(|(_, cause)| cause)
+}
+
 /// An entity's component from a `(stride, map, pools)` table.
 unsafe fn ecs_slot_ptr(
     ent_idx: usize,
@@ -491,7 +503,7 @@ unsafe fn is_aircraft_vehicle(veh: u64) -> bool {
     }
 }
 
-unsafe fn vehicle_seat_for_player(base: usize, local_player: u64) -> VehicleSeat {
+pub(crate) unsafe fn vehicle_seat_for_player(base: usize, local_player: u64) -> VehicleSeat {
     if !ptr_ok(local_player) {
         return VehicleSeat::None;
     }

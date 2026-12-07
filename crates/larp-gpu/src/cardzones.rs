@@ -912,6 +912,7 @@ pub(crate) fn report() {
             }
         }
     }
+    crate::bench::card(queues[0].0, queues[1].0, frames);
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();

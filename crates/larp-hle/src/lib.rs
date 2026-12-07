@@ -28,10 +28,12 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod bench;
 pub mod firstperson;
 mod host;
 pub mod modules;
 pub mod mousehook;
+pub mod noclip;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

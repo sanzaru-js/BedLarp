@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+mod benchpad;
 mod playstation;
 mod script;
 mod sdl;
@@ -345,6 +346,47 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
     } else {
         (pads, keys)
     }
+}
+
+/// The noclip by hand (`crate::noclip`, `LARP_NOCLIP=1`): F5 turns it on
+/// and off. While it is on, W/A/S/D, Space, C, Z and Shift, and the pads'
+/// left stick, triggers and A, move the player instead, and the title gets
+/// none of them.
+fn noclip_input((mut pads, mut keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    if !crate::noclip::by_hand_allowed() {
+        return (pads, keys);
+    }
+    // Virtual keys: F5, W, A, S, D, Space, C, Z, Shift, left and right Shift.
+    const F5: u8 = 0x74;
+    const TAKEN: [u8; 11] = [F5, 0x57, 0x41, 0x53, 0x44, 0x20, 0x43, 0x5A, 0x10, 0xA0, 0xA1];
+    let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    let one = |on: bool| if on { 1.0f32 } else { 0.0 };
+    // A stick nearer its rest than this is at rest.
+    let stick = |v: f32| if v.abs() < 0.2 { 0.0 } else { v };
+    let mut right = one(held(0x44)) - one(held(0x41));
+    let mut forward = one(held(0x57)) - one(held(0x53));
+    let mut up = one(held(0x20) || held(0x43)) - one(held(0x5A));
+    let mut fast = held(0x10) || held(0xA0) || held(0xA1);
+    for pad in pads.iter().flatten() {
+        right += stick(pad.left_x);
+        forward += stick(pad.left_y);
+        up += pad.right_trigger - pad.left_trigger;
+        fast |= pad.buttons & A != 0;
+    }
+    let f5 = held(F5);
+    if !crate::noclip::input(f5, right.clamp(-1.0, 1.0), forward.clamp(-1.0, 1.0), up.clamp(-1.0, 1.0), fast) {
+        keys.retain(|k| k.virtual_key != F5);
+        return (pads, keys);
+    }
+    keys.retain(|k| !TAKEN.contains(&k.virtual_key));
+    for pad in pads.iter_mut().flatten() {
+        pad.left_x = 0.0;
+        pad.left_y = 0.0;
+        pad.left_trigger = 0.0;
+        pad.right_trigger = 0.0;
+        pad.buttons &= !A;
+    }
+    (pads, keys)
 }
 
 /// While the layer makes the title's pipelines the title gets pads at
@@ -678,7 +720,7 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys) = held_at_menu(noclip_input(menu_input(pads, perf_key(keys))));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -816,7 +858,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(benchpad::wrap(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

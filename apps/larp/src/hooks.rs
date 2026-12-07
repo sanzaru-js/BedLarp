@@ -972,12 +972,19 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// before the input is read. The two are never on together on one card (a
 /// card has NVAPI's driver or AMD's, not both), but the order stays fixed
 /// for the day one does.
+///
+/// Before the original tick the benchmark reads the player and runs its
+/// clock and weather changes (`larp_hle::bench`), then the noclip moves
+/// the player (`larp_hle::noclip`), on the update thread before the tick's
+/// jobs.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
+    larp_hle::bench::tick();
+    larp_hle::noclip::tick(noclip_camera);
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -1583,6 +1590,34 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
+}
+
+/// The camera's right and forward in the world, for the noclip by hand
+/// (`larp_hle::noclip`): from the viewport record the calling thread picks
+/// ([`camera`]), when frame generation has the records.
+fn noclip_camera() -> Option<([f32; 3], [f32; 3])> {
+    let m = camera()?.matrix;
+    let right = [m[0][0], m[0][1], m[0][2]];
+    // The matrix's third row is the camera's back.
+    let forward = [-m[2][0], -m[2][1], -m[2][2]];
+    let finite = right.iter().chain(&forward).all(|v| v.is_finite());
+    (finite && forward.iter().any(|v| *v != 0.0)).then_some((right, forward))
+}
+
+/// Readies the noclip (`larp_hle::noclip`, `LARP_NOCLIP_ROUTE`,
+/// `LARP_NOCLIP`) with this build's player table, if it has one. It moves
+/// the player from the in-game tick's hook ([`reflex`]). Call before the
+/// title runs.
+pub fn noclip(blake3_hex: &str, base: usize) {
+    larp_hle::noclip::install(larp_game::hooks::hooks(blake3_hex).and_then(|h| h.player.as_ref()), base);
+}
+
+/// Readies the benchmark (`larp_hle::bench`, `LARP_BENCH`) with this
+/// build's clock and weather functions, if it has them; its thread starts
+/// here and waits for the world. Call before the title runs, after
+/// [`noclip`].
+pub fn bench(blake3_hex: &str, base: usize) {
+    larp_hle::bench::install(larp_game::hooks::hooks(blake3_hex).and_then(|h| h.environment.as_ref()), base);
 }
 
 /// Gives frame generation the title's camera, if this build's viewport
