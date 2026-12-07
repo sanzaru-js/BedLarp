@@ -12824,7 +12824,25 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: three, or what `LARP_SWAP_BUFFERS` asks (2 to
+/// 4). With frame generation two pictures or more are presented to each of
+/// the title's, and with two buffers a present of ours waited for a buffer
+/// to come free, under the presenting side's lock, which the title's present
+/// waits for (`crate::dlssfg`): the frame it ends waited with it.
+fn buffers() -> u32 {
+    static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUFFERS.get_or_init(|| {
+        let asked = std::env::var("LARP_SWAP_BUFFERS").ok();
+        match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
+            None => 3,
+            Some(Ok(n)) if (2..=4).contains(&n) => n,
+            Some(_) => {
+                tracing::warn!("swap chain: LARP_SWAP_BUFFERS={} is not 2 to 4; 3 are made", asked.unwrap_or_default());
+                3
+            }
+        }
+    })
+}
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -13044,6 +13062,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        crate::dlssfg::line();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -13451,7 +13470,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13677,7 +13696,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -13745,6 +13764,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                buffers = buffers(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
