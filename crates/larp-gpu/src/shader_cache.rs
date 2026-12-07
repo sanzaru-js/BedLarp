@@ -121,6 +121,14 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(&[0]);
     }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    // And the code generation switches as they come out on this host
+    // (`LARP_ADDR_FOLD`...): nothing when none is on, so the keys of a run
+    // without them stay as they were.
+    if let Some(value) = larp_shader::emit::codegen_key() {
+        hash.update(b"codegen\0");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
 }
 
 /// The digest (hex) of this host's translation settings ([`host_values`]):
@@ -204,6 +212,9 @@ fn build() -> &'static [u8; 32] {
             );
         }
         crate::descriptor::host::probe_view_limit();
+        if let Some(switches) = larp_shader::emit::codegen_key() {
+            tracing::info!("shaders: {switches} on");
+        }
         let revisions = larp_shader::emit::key::revisions_digest();
         let by_revisions = {
             let mut hash = blake3::Hasher::new();

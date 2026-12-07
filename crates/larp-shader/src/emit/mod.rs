@@ -212,6 +212,67 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// `LARP_ADDR_FOLD`: buffer byte offsets made without the operations that
+/// cannot change them ([`ADDR_FOLD`]), and on an AMD host without the
+/// clamp NVIDIA's card needs under vkd3d-proton ([`ADDR_NO_CLAMP`]).
+/// - unset or `0`: neither (as before).
+/// - `1`: both ([`ADDR_NO_CLAMP`] only where the host is AMD).
+/// - `exact`: [`ADDR_FOLD`] alone.
+///
+/// The host's vendor is read at each call (`set_host_amd`, when the host
+/// device is made). Part of the translation: the shader cache keys on it
+/// ([`codegen_key`]).
+pub fn addr_fold() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_ADDR_FOLD.get() {
+        return bits;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_addr_fold(std::env::var("LARP_ADDR_FOLD").ok().as_deref()));
+    if lower::host_is_amd() { asked } else { asked & !ADDR_NO_CLAMP }
+}
+
+/// [`addr_fold`]: a wrap check (`lower.rs` `shifted`) or an offset clamp
+/// (`shader.rs` `op`) is left out where the offset's bounds, from what it
+/// is made of (`Module::upper_bound`), show it changes nothing; the shift
+/// tables' dwords are read through the masks their contents fit in (the
+/// host writes 0, 4, 8, 12 or `SHIFT_STRUCTURE` there, and offsets in the
+/// heap view below `CONSTANTS_REACH`), so a constant offset's sum is
+/// bounded. Exact.
+pub const ADDR_FOLD: u32 = 1;
+/// [`addr_fold`]: no clamp of buffer offsets to 2^31 - 64 (`shader.rs`
+/// `op`), on an AMD host: an offset past the clamp is past every host
+/// buffer view either way, which the card bounds (zeros read, writes
+/// dropped). The clamp is for NVIDIA under vkd3d-proton.
+pub const ADDR_NO_CLAMP: u32 = 2;
+
+fn parse_addr_fold(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1") => ADDR_FOLD | ADDR_NO_CLAMP,
+        Some("exact") => ADDR_FOLD,
+        _ => 0,
+    }
+}
+
+/// The code generation switches in effect on this host that change the
+/// translation ([`addr_fold`]), for the shader cache's key:
+/// nothing when none does, so the keys of a run without them stay as they
+/// were.
+pub fn codegen_key() -> Option<String> {
+    let mut parts = Vec::new();
+    let fold = addr_fold();
+    if fold != 0 {
+        parts.push(format!("LARP_ADDR_FOLD={fold}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`addr_fold`] for the tests on this thread.
+    pub(crate) static TEST_ADDR_FOLD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
@@ -1450,5 +1511,33 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod codegen_switch_tests {
+    use super::{ADDR_FOLD, ADDR_NO_CLAMP, TEST_ADDR_FOLD, codegen_key, parse_addr_fold};
+
+    #[test]
+    fn addr_fold_reads_its_values() {
+        for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
+            assert_eq!(parse_addr_fold(off), 0, "{off:?}");
+        }
+        assert_eq!(parse_addr_fold(Some("1")), ADDR_FOLD | ADDR_NO_CLAMP);
+        assert_eq!(parse_addr_fold(Some(" 1 ")), ADDR_FOLD | ADDR_NO_CLAMP);
+        assert_eq!(parse_addr_fold(Some("exact")), ADDR_FOLD);
+    }
+
+    /// With every switch off the key takes nothing more: the shader cache's
+    /// keys stay as they were.
+    #[test]
+    fn switches_off_add_nothing_to_the_key() {
+        TEST_ADDR_FOLD.set(Some(0));
+        assert_eq!(codegen_key(), None);
+        TEST_ADDR_FOLD.set(Some(ADDR_FOLD));
+        assert_eq!(codegen_key().as_deref(), Some("LARP_ADDR_FOLD=1"));
+        TEST_ADDR_FOLD.set(Some(ADDR_FOLD | ADDR_NO_CLAMP));
+        assert_eq!(codegen_key().as_deref(), Some("LARP_ADDR_FOLD=3"));
+        TEST_ADDR_FOLD.set(None);
     }
 }

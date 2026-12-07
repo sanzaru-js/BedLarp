@@ -316,6 +316,87 @@ impl Module {
         }
     }
 
+    /// The bits of the integer type `ty`; `None` for any other type.
+    fn int_width(&self, ty: Ty) -> Option<u32> {
+        match self.types[ty.0 as usize] {
+            TypeDef::Int(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// An upper bound of the unsigned 32-bit integer `v` that holds for
+    /// every input, from what it is made of (constants, masks, shifts,
+    /// sums that cannot pass 2^32, selects, unsigned minima); 2^32 - 1
+    /// where nothing smaller is known. For `LARP_ADDR_FOLD`
+    /// (`emit::addr_fold`).
+    pub fn upper_bound(&self, v: V) -> u64 {
+        self.upper_bound_within(v, 8)
+    }
+
+    fn upper_bound_within(&self, v: V, depth: u32) -> u64 {
+        const ANY: u64 = u32::MAX as u64;
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Int(x)) => match self.int_width(ty) {
+                    Some(b @ 1..=32) => (x as u64) & ((1u64 << b) - 1),
+                    _ => ANY,
+                },
+                _ => ANY,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if self.int_width(inst.ty) != Some(32) {
+                    return ANY;
+                }
+                let ub = |x: V| self.upper_bound_within(x, depth - 1);
+                let k = |x: V| self.int_value(x).map(|n| n as u64 & ANY);
+                match &inst.op {
+                    Op::Bin(Bin::And, a, b) => ub(*a).min(ub(*b)),
+                    Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                        // Every bit up to the highest either may have.
+                        let m = ub(*a).max(ub(*b));
+                        if m == 0 { 0 } else { ((1u64 << (64 - m.leading_zeros())) - 1).min(ANY) }
+                    }
+                    Op::Bin(Bin::Add, a, b) => (ub(*a) + ub(*b)).min(ANY),
+                    Op::Bin(Bin::LShr, a, s) => match k(*s) {
+                        Some(s) if s < 32 => ub(*a) >> s,
+                        _ => ANY,
+                    },
+                    Op::Bin(Bin::Shl, a, s) => match k(*s) {
+                        Some(s) if s < 32 => (ub(*a) << s).min(ANY),
+                        _ => ANY,
+                    },
+                    // (A quotient by 0 is 2^32 - 1 in DXIL.)
+                    Op::Bin(Bin::UDiv, a, d) => match k(*d) {
+                        Some(d) if d > 0 => ub(*a) / d,
+                        _ => ANY,
+                    },
+                    Op::Bin(Bin::URem, a, d) => match k(*d) {
+                        Some(d) if d > 0 => ub(*a).min(d - 1),
+                        _ => ANY,
+                    },
+                    Op::Select(_, a, b) => ub(*a).max(ub(*b)),
+                    Op::Cast(Cast::ZExt, x) => match self.int_width(self.type_of(*x)) {
+                        Some(b) if b < 32 => (1u64 << b) - 1,
+                        _ => ANY,
+                    },
+                    // UMin and UMax (`dx.op.binary.i32`, opcodes 40 and 39).
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.binary.i32" && args.len() == 3 =>
+                    {
+                        match self.int_value(args[0]) {
+                            Some(40) => ub(args[1]).min(ub(args[2])),
+                            Some(39) => ub(args[1]).max(ub(args[2])),
+                            _ => ANY,
+                        }
+                    }
+                    _ => ANY,
+                }
+            }
+            _ => ANY,
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -1609,5 +1690,72 @@ mod tests {
             }
             assert!(!m.write().is_empty());
         }
+    }
+
+    /// `LARP_ADDR_FOLD`'s bounds (`Module::upper_bound`): what each form
+    /// lets through, and nothing below 2^32 - 1 for a value it cannot see
+    /// into.
+    #[test]
+    fn upper_bounds_follow_what_a_value_is_made_of() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let b = m.new_block();
+        // An i32 the module cannot see into (a load's result, say).
+        let read_ty = m.func_ty(i32t, vec![]);
+        let _ = m.ptr(read_ty);
+        let read = m.function("dx.op.read", read_ty, Some(Attr::ReadOnly), false);
+        let x = m.call(b, read, vec![]);
+        let y = m.call(b, read, vec![]);
+        let any = u64::from(u32::MAX);
+        assert_eq!(m.upper_bound(x), any);
+        let k = |m: &mut Module, v: u32| m.i32(v);
+        let (k5, k2, kff, k4) = (k(&mut m, 5), k(&mut m, 2), k(&mut m, 0xff), k(&mut m, 4));
+        assert_eq!(m.upper_bound(kff), 0xff);
+        let minus = k(&mut m, u32::MAX - 3);
+        assert_eq!(m.upper_bound(minus), u64::from(u32::MAX - 3));
+        // (x >> 5) << 2, as a slot's byte is made.
+        let s = m.bin(b, Bin::LShr, x, k5);
+        let s = m.bin(b, Bin::Shl, s, k2);
+        assert_eq!(m.upper_bound(s), (u64::from(u32::MAX) >> 5) << 2);
+        // A shift that may push bits out says nothing.
+        let wide = m.bin(b, Bin::Shl, x, k4);
+        assert_eq!(m.upper_bound(wide), any);
+        // A mask, a sum that cannot pass 2^32, and one that may.
+        let masked = m.bin(b, Bin::And, y, kff);
+        assert_eq!(m.upper_bound(masked), 0xff);
+        let sum = m.bin(b, Bin::Add, masked, k4);
+        assert_eq!(m.upper_bound(sum), 0x103);
+        let over = m.bin(b, Bin::Add, x, k4);
+        assert_eq!(m.upper_bound(over), any);
+        let either = m.bin(b, Bin::Or, masked, k4);
+        assert_eq!(m.upper_bound(either), 0xff);
+        // A select: the larger arm.
+        let c = m.cmp(b, pred::EQ, x, y);
+        let sel = m.select(b, c, masked, s);
+        assert_eq!(m.upper_bound(sel), (u64::from(u32::MAX) >> 5) << 2);
+        // UMin (`dx.op.binary.i32` 40) and UMax (39).
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let _ = m.ptr(bin_ty);
+        let binary = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let (o40, o39, last) = (k(&mut m, 40), k(&mut m, 39), k(&mut m, 0x1f_ffff));
+        let umin = m.call(b, binary, vec![o40, x, last]);
+        assert_eq!(m.upper_bound(umin), 0x1f_ffff);
+        let umax = m.call(b, binary, vec![o39, masked, last]);
+        assert_eq!(m.upper_bound(umax), 0x1f_ffff);
+        // Division: by a constant not 0 only (DXIL's quotient by 0 is 2^32 - 1).
+        let zero = k(&mut m, 0);
+        let q = m.bin(b, Bin::UDiv, masked, k4);
+        assert_eq!(m.upper_bound(q), 0xff / 4);
+        let q0 = m.bin(b, Bin::UDiv, masked, zero);
+        assert_eq!(m.upper_bound(q0), any);
+        let r = m.bin(b, Bin::URem, x, k4);
+        assert_eq!(m.upper_bound(r), 3);
+        // A narrower integer widened.
+        let byte = m.cast(b, Cast::Trunc, x, i8t);
+        let wide = m.cast(b, Cast::ZExt, byte, i32t);
+        assert_eq!(m.upper_bound(wide), 0xff);
+        let signed = m.cast(b, Cast::SExt, byte, i32t);
+        assert_eq!(m.upper_bound(signed), any);
     }
 }

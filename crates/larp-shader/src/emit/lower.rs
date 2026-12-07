@@ -9983,6 +9983,15 @@ impl<'a> Lower<'a> {
         }
         let (in_heap, _, offset) = self.in_heap(index);
         let shift = self.shift_at(index);
+        // `LARP_ADDR_FOLD`: the offset as the host writes it, below
+        // `CONSTANTS_REACH` (`descriptor/host.rs` `heap_view`), so a
+        // constant offset added to it cannot pass 2^32 ([`Self::shifted`]).
+        let offset = if super::addr_fold() & super::ADDR_FOLD != 0 {
+            let below = self.s.m.i32(0x7fff_fff0);
+            self.s.m.bin(self.cur, Bin::And, offset, below)
+        } else {
+            offset
+        };
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -10010,7 +10019,15 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let shift = self.as_int(f);
+        // `LARP_ADDR_FOLD`: the dword as the host writes it (0, 4, 8, 12 or
+        // `SHIFT_STRUCTURE`, `descriptor/host.rs` `write_shift`), so a
+        // constant offset added to it cannot pass 2^32 ([`Self::shifted`]).
+        if super::addr_fold() & super::ADDR_FOLD != 0 {
+            let byte = self.s.m.i32(0xff);
+            return self.s.m.bin(c, Bin::And, shift, byte);
+        }
+        shift
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -10018,9 +10035,16 @@ impl<'a> Lower<'a> {
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
+    /// With `LARP_ADDR_FOLD` the sum alone where the bounds of `off` and
+    /// `shift` show it cannot pass 2^32 (`Module::upper_bound`).
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
+        if super::addr_fold() & super::ADDR_FOLD != 0
+            && self.s.m.upper_bound(off) + self.s.m.upper_bound(shift) <= u64::from(u32::MAX)
+        {
+            return biased;
+        }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
     }

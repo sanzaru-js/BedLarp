@@ -480,15 +480,21 @@ impl Shader {
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
         let bounded: Vec<V>;
+        // `LARP_ADDR_FOLD` (`super::addr_fold`): no clamp on an AMD host,
+        // none of an offset that cannot pass it.
+        let fold = super::addr_fold();
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if fold & super::ADDR_NO_CLAMP == 0 => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && !(fold & super::ADDR_FOLD != 0 && self.m.upper_bound(args[at]) <= u64::from(most))
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     let mut all = args.to_vec();

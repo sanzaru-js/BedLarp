@@ -1300,4 +1300,74 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// `LARP_ADDR_FOLD` (`super::super::addr_fold`) changes no result: raw
+    /// loads through the table's view at offsets the code computes (in
+    /// the view, past it, past the clamp to 2^31 - 64, near 2^32, and
+    /// one whose sum wraps to the view's start) and at a constant offset,
+    /// translated without it, with its exact folds alone and with the
+    /// clamp left out too, read the same on the hardware and on WARP.
+    #[test]
+    fn folded_buffer_offsets_read_what_unfolded_ones_read() {
+        use super::super::TEST_ADDR_FOLD;
+        // buffer_store_dword v2, off, s[8:11] offset:16 (the marker), then
+        // buffer_load_dword v0, v1, s[8:11] offen offset:4, or
+        // buffer_load_dword v0, off, s[8:11] offset:16.
+        let marker_store = buffer_store_dword(2, 8, 16);
+        let [w0, w1] = mubuf(0x0C, 0, 1, 8, false, 4);
+        let computed = [w0 | 1 << 12, w1];
+        let constant = mubuf(0x0C, 0, 0, 8, false, 16);
+        const MARKER: u32 = 0x5EED_1234;
+        // (v1, the dword a load at v1 + 4 reads: None where a sum wraps
+        // onto the view's start, which holds an earlier result).
+        let offsets: &[(u32, Option<u32>)] = &[
+            (12, Some(MARKER)),
+            (0, Some(0)),
+            (12 + 256, Some(0)),
+            (0x7fff_ffb8, Some(0)),
+            (0x7fff_ffc0, Some(0)),
+            (0x7fff_fffc, Some(0)),
+            (0x8000_0000, Some(0)),
+            (0xffff_fff0, Some(0)),
+            (0xffff_fff8, Some(0)),
+            (0xffff_fffc, None),
+        ];
+        let cases: Vec<[u32; 4]> = offsets.iter().map(|&(at, _)| [at, MARKER, 0, 0]).collect();
+        let mut by_mode: Vec<(u32, String, Vec<u32>)> = Vec::new();
+        let mut wrong = Vec::new();
+        for (what, load) in [("computed", computed), ("constant", constant)] {
+            let mut made: Vec<Vec<u8>> = Vec::new();
+            for mode in [0, super::super::ADDR_FOLD, super::super::ADDR_FOLD | super::super::ADDR_NO_CLAMP] {
+                TEST_ADDR_FOLD.set(Some(mode));
+                let mut body = marker_store.to_vec();
+                body.extend(load);
+                let shader = build_cs(&body, false);
+                TEST_ADDR_FOLD.set(None);
+                // Each mode makes other code.
+                assert!(!made.contains(&shader.dxil), "{what}: mode {mode} made what another did");
+                made.push(shader.dxil.clone());
+                for (label, warp) in [("hardware", false), ("warp", true)] {
+                    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                    let Ok(host) = device(warp) else { continue };
+                    let got = run(&host, &shader, &cases, None).unwrap_or_else(|e| panic!("{label}: {e}"));
+                    for (&(at, want), &got) in offsets.iter().zip(&got) {
+                        let want = if what == "constant" { Some(MARKER) } else { want };
+                        if want.is_some_and(|w| w != got) {
+                            wrong.push(format!("{label} {what} mode {mode}: at {at:#x}: {got:#010x}, want {want:#x?}"));
+                        }
+                    }
+                    let key = format!("{label} {what}");
+                    if let Some((_, _, first)) = by_mode.iter().find(|(_, k, _)| *k == key) {
+                        if *first != got {
+                            wrong.push(format!("{key} mode {mode}: {got:#x?}, unfolded {first:#x?}"));
+                        }
+                    } else {
+                        by_mode.push((mode, key, got));
+                    }
+                }
+            }
+        }
+        assert!(!by_mode.is_empty(), "no SM 6.6 device");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
