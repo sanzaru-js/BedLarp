@@ -275,6 +275,12 @@ pub fn is_menu_or_paused() -> bool {
     menu_or_paused_cause().is_some()
 }
 
+/// Whether the title is on a pause menu, the map or a front-end screen, with a player in the world (for
+/// `larp_gpu::pager`'s loan past a lowered stream budget).
+fn paused_for_streaming() -> bool {
+    matches!(menu_or_paused_cause(), Some(cause) if cause != "no_local_player")
+}
+
 /// The first check that makes [`is_menu_or_paused`] true, or `None`.
 pub fn menu_or_paused_cause() -> Option<&'static str> {
     let base = READ_BASE.load(Ordering::Acquire);
@@ -553,6 +559,9 @@ pub unsafe fn install(base: usize) {
         return;
     }
     READ_BASE.store(base, Ordering::Release);
+    // The pager lends past a lowered stream budget while the title is on a menu or the map (not while it
+    // loads, before there is a player).
+    larp_gpu::pager::set_paused_probe(paused_for_streaming);
     if !mnk::native_mouse_allowed() {
         tracing::info!("mouse and keyboard: native mouse camera off (LARP_NATIVE_MOUSE=0)");
         return;
