@@ -283,6 +283,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
+    out.dedup();
     out
 }
 
@@ -471,6 +472,34 @@ impl Update {
         }
         S_OK
     }
+}
+
+/// If a crash happens after `migrate` commits `v1` to the new folder and before
+/// it removes the old one, `containers` sees both folders on the next scan and
+/// must still report the container once (not double-count it in `used_bytes` or
+/// emit duplicate entries during enumeration).
+#[cfg(test)]
+#[test]
+fn crash_after_migration_commit_does_not_duplicate_container() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-mig-dedup-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let dir = container_dir(&root, "slot");
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"data"))]).unwrap();
+
+    let found = containers(&root);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0], ("slot".to_owned(), dir.clone()));
+    assert!(!old.exists(), "old folder should be removed during recovery");
+
+    // Re-create the crash-after-commit state to verify `used_bytes` does not double-count.
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"data").unwrap();
+    let used = used_bytes(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(used, 4);
 }
 
 /// Deletes a container: renamed away (one step), then removed.
