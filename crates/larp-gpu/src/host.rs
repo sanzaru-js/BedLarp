@@ -637,35 +637,21 @@ mod copy_runs_tests {
     }
 }
 
-/// `LARP_COPY_WAIT_SPIN_US=<n>`: how long [`Host::behind_copies`] looks at
-/// the copy queue's fence before it puts a wait on a host queue (0, the
-/// default: not at all; at most 2000).
-fn copy_wait_spin_us() -> u64 {
-    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *US.get_or_init(|| {
-        let us = std::env::var("LARP_COPY_WAIT_SPIN_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(2000);
-        if us > 0 {
-            tracing::info!(us, "copy queue: its fence is looked at before a host queue is told to wait for it (LARP_COPY_WAIT_SPIN_US)");
+/// Diagnostics, with `LARP_D3D12_DRED` (the lists' commands are noted):
+/// the commands a title host list with nothing for the card
+/// ([`HostList::card_empty`]) holds all the same, each kind said once (its
+/// text with the digits taken out, cut at 70 characters).
+#[cfg(feature = "diagnostics")]
+fn empty_list_notes(list: &HostList) {
+    static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    for (text, _) in notes.iter() {
+        let key: String = text.chars().filter(|c| !c.is_ascii_digit()).take(70).collect();
+        if seen.len() < 400 && seen.insert(key) {
+            tracing::info!("a title host list with nothing for the card holds: {}", text.chars().take(300).collect::<String>());
         }
-        us
-    })
-}
-
-/// Since the last report: the looks of [`copy_wait_spin_us`], those that
-/// saw the fence reach the value (no wait put on the queue), and the
-/// microseconds they took.
-static COPY_SPINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// With `LARP_CARD_TIMES` and [`copy_wait_spin_us`]: what the looks did.
-pub(crate) fn copy_spin_report(frames: f64) {
-    let [tries, reached, us] = COPY_SPINS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if tries > 0 {
-        tracing::info!(
-            "copy queue waits (LARP_COPY_WAIT_SPIN_US), per frame over {frames:.0} frames: {:.1} looks at its fence before              a wait, {:.1} of them saw it reach the value (no wait put on the host queue), {:.3} ms looking",
-            tries as f64 / frames,
-            reached as f64 / frames,
-            us as f64 / 1e3 / frames
-        );
     }
 }
 
@@ -7267,34 +7253,6 @@ impl Host {
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
             return;
         }
-        // `LARP_COPY_WAIT_SPIN_US`: the copies are short and the copy queue
-        // is mostly idle, so its fence reaches the value within some tens
-        // of microseconds; this thread looks at it that long before it
-        // puts a wait on the queue. A wait the queue was never told to
-        // make costs the card nothing; one it was told to make it stands
-        // at when it comes to it, however long ago the copies ran
-        // (LARP_CARD_TIMES: "behind a wait for the copy queue"). The order
-        // is the same either way: the copies have run before the lists.
-        let spin = copy_wait_spin_us();
-        if spin > 0 {
-            let began = std::time::Instant::now();
-            let budget = std::time::Duration::from_micros(spin);
-            let mut reached = false;
-            while began.elapsed() < budget {
-                // SAFETY: a plain query.
-                if unsafe { self.copy_fence.GetCompletedValue() } >= value {
-                    reached = true;
-                    break;
-                }
-                std::hint::spin_loop();
-            }
-            COPY_SPINS[0].fetch_add(1, Ordering::Relaxed);
-            COPY_SPINS[1].fetch_add(u64::from(reached), Ordering::Relaxed);
-            COPY_SPINS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-            if reached {
-                return;
-            }
-        }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
@@ -9938,6 +9896,10 @@ impl Host {
             // (`crate::queues::fewer_lists`).
             let title = late && !own && fits && !list.released() && crate::queues::count_lists();
             let mut empty = title && list.card_empty();
+            #[cfg(feature = "diagnostics")]
+            if empty {
+                empty_list_notes(list);
+            }
             if fits
                 && repeat.again
                 && repeat.syncs

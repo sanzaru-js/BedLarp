@@ -1198,7 +1198,6 @@ pub(crate) fn report() {
     }
     crate::framewaits::report(frames);
     crate::queues::lists_report(frames);
-    crate::host::copy_spin_report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !sized.is_empty() {
