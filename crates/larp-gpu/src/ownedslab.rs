@@ -167,10 +167,27 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !on() {
+        return None;
+    }
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, make)
+}
+
+/// `LARP_OWNED_SLAB=0` (or `off`): every such copy is committed on its own,
+/// as before (an A/B switch for a card whose memory is nearly full). On by
+/// default. Read once.
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OWNED_SLAB").map_or(true, |v| !matches!(v.trim(), "0" | "off"));
+        if !on {
+            tracing::info!("host copies of GPU-owned memory: each committed on its own (LARP_OWNED_SLAB=0)");
+        }
+        on
+    })
 }
 
 fn make() -> Option<ID3D12Heap> {
