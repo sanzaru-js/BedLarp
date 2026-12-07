@@ -1409,8 +1409,19 @@ fn progress() {
 fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 50;
-    let title = larp_core::i18n::text("overlay.compiling_pipelines");
-    const HINT: &str = "You can continue once the pipelines are compiled.";
+    // Mostly taken from the cache (a start after the first, or an update that kept the shaders): said so, so a
+    // load is not taken for a compile (from MrEikka/jaxe v2026.12.06.14).
+    let (loaded, made_blobs) = (
+        super::blobs::LOADED.load(std::sync::atomic::Ordering::Relaxed),
+        super::blobs::MADE.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let from_cache = loaded > 0 && loaded * 2 >= made_blobs.max(1);
+    let title = if from_cache { "Loading pipelines from the cache" } else { larp_core::i18n::text("overlay.compiling_pipelines") };
+    let hint: &str = if from_cache {
+        "From the cache: quick, nothing is compiled."
+    } else {
+        "Compiled once; after an update 15+ minutes."
+    };
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
@@ -1425,7 +1436,7 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
                 ],
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
-            Row { band: Band::Plain, spans: vec![Span { column: 0, text: HINT.into(), tone: Tone::Dim }] },
+            Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint.into(), tone: Tone::Dim }] },
         ],
     }
 }
@@ -1647,6 +1658,9 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
         None => (logical * 3 / 4).clamp(2, 24),
     };
+    // On AMD the default is at most 8: the driver's compiler (amdxc64) crashes under parallel
+    // load (gamingwithhomie/larp #208, v1.1.12-amd); LARP_PRELOAD_THREADS still wins.
+    let workers = if env_val.is_none() && larp_shader::emit::host_is_amd_now() { workers.min(8) } else { workers };
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }

@@ -32,6 +32,30 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
+    // The build the command line and `zip-logs` name: the tag the checkout is
+    // at, with -dirty for local changes (`git describe`);
+    // LARP_RELEASE_VERSION for a build whose sources have no git (a release
+    // zip); and nothing, read as "source", otherwise. A rebuild picks up a
+    // new tag: cargo watches .git/HEAD, not the tags.
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
+    let version = std::env::var("LARP_RELEASE_VERSION")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let out = std::process::Command::new("git")
+                .args(["describe", "--tags", "--always", "--dirty"])
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
+                .output()
+                .ok()?;
+            (out.status.success())
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|v| !v.is_empty())
+        });
+    if let Some(version) = version {
+        println!("cargo:rustc-env=LARP_VERSION={version}");
+    }
     replacements();
 }
 

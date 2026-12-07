@@ -555,6 +555,13 @@ mod sampler {
                 ];
                 rows.push(device(name, figures.into_iter().flatten().collect::<Vec<_>>().join("  ")));
             }
+            // The build the panel is drawn by, embedded by `build.rs`: a bug
+            // report can name the version the player saw (issue #427).
+            rows.push(line(
+                larp_core::i18n::text("perf.version"),
+                option_env!("LARP_VERSION").unwrap_or("source"),
+                Tone::Dim,
+            ));
             if let Some(session) = session() {
                 rows.push(line(larp_core::i18n::text("perf.session"), session, Tone::Value));
             }

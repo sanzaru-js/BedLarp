@@ -127,15 +127,27 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
+    // the launcher's Controls tab and F10), and `auto` asks whether it is on.
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        if let Some(keys) = larp_hle::modules::gameinput::mnk::prompt_keys() {
+            larp_game::prompts::use_bound_keys(keys);
+        }
+        larp_game::prompts::use_printed_letters(
+            larp_hle::modules::gameinput::mnk::printed_letters(),
+        );
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
             _ if larp_hle::modules::gameinput::playstation_pad_present() => {
                 Some(larp_game::prompts::Style::PlayStation)
+            }
+            _ if larp_hle::modules::gameinput::mnk::enabled() => {
+                Some(larp_game::prompts::Style::KeyCaps)
             }
             _ => None,
         };
@@ -159,8 +171,7 @@ pub fn run(
     larp_hle::modules::xmem::reserve_low4g_cushion();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
     if let Some(res) = larp_hle::settings::requested_resolution() {
         crate::hooks::ui_pool_for_resolution(
             &hash,

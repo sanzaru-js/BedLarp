@@ -309,6 +309,63 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// The host textures of title textures the title released, until the host slots that still show them are
+/// made null ([`released`]). Held here so no new resource takes their address before that.
+static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The title released a texture whose host copy is `texture`. A host slot holds the resource it shows until the
+/// title writes the slot again (`host::HostHeap::keep`), but at a frame reset (a respawn, an upscaler change in
+/// F10) the title makes its render targets anew in other slots and never writes the old ones again: they held a
+/// whole frame's targets of the old size (some 100, 0.4 to 0.9 GB on the card) for the rest of the run, and near
+/// the card's budget the driver moved hot resources to the PC's memory (2 to 8 fps until a restart; larp-amd
+/// issues 369, 389, 351). Such slots are made null, as they were before their view was made, a few seconds later
+/// on a thread of their own (`host::HostHeap::unmake_released`): a slot the title uses again is made again.
+pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push(texture.clone());
+    THREAD.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-released-slots".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let gone = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
+            if gone.is_empty() {
+                continue;
+            }
+            let _ = let_go_released(&gone);
+            // (The slots' references were retired by the unmaking; these go now.)
+            drop(gone);
+        });
+    });
+}
+
+/// Makes null the host slots of every shader heap that show one of `gone`; how many.
+fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]) -> u32 {
+    use windows::core::Interface;
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut n = [0, 0];
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
+        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
+            let [made, unmade] = host.unmake_released(&ptrs);
+            n[0] += made;
+            n[1] += unmade;
+        }
+    }
+    drop(heaps);
+    // (A frame reset lets go of a hundred or so: said for the first few such.)
+    if n[0] >= 16 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::info!(
+            slots = n[0],
+            not_counted_made = n[1],
+            textures = gone.len(),
+            "descriptors: host slots that showed textures the title released made null"
+        );
+    }
+    n[0]
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -325,6 +382,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 

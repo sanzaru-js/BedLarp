@@ -141,6 +141,12 @@ pub fn run() -> Result<()> {
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    // Which build packed the zip, first so a report cannot be read without
+    // one (the same version the `--version` line prints).
+    entries.push((
+        "version.txt".to_owned(),
+        format!("larp {}\n", option_env!("LARP_VERSION").unwrap_or("source")).into_bytes(),
+    ));
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 1. logs\*.log beside larp

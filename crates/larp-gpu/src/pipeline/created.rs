@@ -850,6 +850,50 @@ mod tests {
         assert_eq!(changed, programs, "a program is the same in both forms");
     }
 
+    /// Writes the translation (DXIL container) of the programs named in `LARP_DUMP_PROGRAMS` (16-hex
+    /// hashes, commas; `all-compute` for every compute program) from the cache in `LARP_LIST_BENCH_DIR`
+    /// to `LARP_DUMP_OUT\<hash>.<stage>.dxil`, translated as on an AMD host with 64-lane waves (an RX 9000
+    /// or RX 7000). For compiling them offline with AMD's compiler (RGA) to find one that crashes it.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn dump_translations_for_an_amd_host() {
+        use larp_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_LIST_BENCH_DIR"), std::env::var_os("LARP_DUMP_OUT")) else { return };
+        let (dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(out));
+        std::fs::create_dir_all(&out).unwrap();
+        set_host_amd(true);
+        set_host_rdna2(false);
+        // LARP_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
+        let wave = std::env::var("LARP_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
+        set_host_max_wave(wave);
+        let wanted = std::env::var("LARP_DUMP_PROGRAMS").unwrap_or_default().to_ascii_lowercase();
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let (mut written, mut failed) = (0usize, 0usize);
+        for (short, (_, container, _)) in &stored.0 {
+            // `all`: every program of the cache; `all-compute`: its compute programs.
+            let all_compute = wanted == "all-compute";
+            if wanted != "all" && !all_compute && !wanted.split(',').any(|w| w.trim() == short.as_str()) {
+                continue;
+            }
+            match translate(container) {
+                Ok(t) => {
+                    let stage = format!("{:?}", t.stage).to_ascii_lowercase();
+                    if all_compute && !stage.contains("compute") && !stage.contains("cs") {
+                        continue;
+                    }
+                    std::fs::write(out.join(format!("{short}.{stage}.dxil")), &t.dxil).unwrap();
+                    written += 1;
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("{short}: not translated ({e:?})");
+                }
+            }
+        }
+        println!("written {written}, not translated {failed}, programs in the cache {}", stored.0.len());
+    }
+
     /// Which of the pixel programs named in device-removed reports are in the live-quads form,
     /// and the DXIL size of both forms. Prints only; for picking `LARP_NO_LIVE_QUADS`' default.
     #[test]

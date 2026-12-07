@@ -835,6 +835,23 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     Sony::of(vendor, product)
 }
 
+/// Keep the device already routed to this slot, or take an unclaimed HID pad.
+#[cfg(any(windows, test))]
+pub(super) fn hid_for_slot(
+    slot: usize,
+    pads: &[(u64, PadState)],
+    owner: impl Fn(usize) -> u64,
+) -> Option<(u64, PadState)> {
+    if pads.is_empty() {
+        return None;
+    }
+    let current = owner(slot);
+    pads.iter()
+        .find(|(id, _)| *id == current)
+        .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
+        .copied()
+}
+
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
@@ -1508,6 +1525,26 @@ mod tests {
             slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
             Some(physical)
         );
+    }
+
+    #[test]
+    fn native_hid_slots_keep_rumble_owners_when_a_lower_slot_disconnects() {
+        let mut owners = [u64::MAX; super::super::PADS];
+        let a = PadState { buttons: A, ..PadState::default() };
+        let b = PadState { buttons: B, ..PadState::default() };
+        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, PadState)]| {
+            // Slot 0 belongs to XInput. The native poll publishes each HID
+            // owner's ID for the rumble callback before asking the next slot.
+            for slot in 1..owners.len() {
+                owners[slot] = hid_for_slot(slot, pads, |i| owners[i])
+                    .map_or(u64::MAX, |(id, _)| id);
+            }
+            *owners
+        };
+        assert_eq!(poll(&mut owners, &[(7, a), (8, b)]), [u64::MAX, 7, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
     }
 
     #[test]
