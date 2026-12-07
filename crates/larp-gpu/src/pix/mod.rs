@@ -51,6 +51,10 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 const FLAG_FORWARD: u8 = 1 << 0;
 const FLAG_LOG: u8 = 1 << 1;
 const FLAG_DISABLED: u8 = 1 << 2;
+/// The card's time is summed by the title's events
+/// (`crate::cardzones::passes`, `LARP_CARD_PASSES`): they are decoded
+/// whatever `LARP_PIX_MARKERS` says, and forwarded only if it says so.
+const FLAG_PASSES: u8 = 1 << 3;
 const FLAG_UNINIT: u8 = 1 << 7;
 static FLAGS: AtomicU8 = AtomicU8::new(FLAG_UNINIT);
 static ENV_MODE: OnceLock<EnvMode> = OnceLock::new();
@@ -139,7 +143,8 @@ fn compute_flags(mode: EnvMode, attached: bool) -> u8 {
 
 fn refresh_flags() -> u8 {
     let attached = CAPTURING.load(Ordering::Relaxed) || ATTACHED.load(Ordering::Relaxed);
-    let flags = compute_flags(env_mode(), attached);
+    let passes = if crate::cardzones::passes() { FLAG_PASSES } else { 0 };
+    let flags = compute_flags(env_mode(), attached) | passes;
     FLAGS.store(flags, Ordering::Relaxed);
     flags
 }
@@ -175,6 +180,9 @@ pub(crate) fn mark_attached() {
 #[inline]
 pub(crate) fn enabled() -> bool {
     let f = flags();
+    if f & FLAG_PASSES != 0 {
+        return true;
+    }
     if f & FLAG_DISABLED != 0 {
         return false;
     }

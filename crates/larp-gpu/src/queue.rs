@@ -771,6 +771,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             if this.is_null() { u32::MAX } else { queue(this).kind },
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
+        if crate::cardzones::passes() {
+            crate::cardzones::under(this as usize, || lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).collect());
+        }
         if !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -881,6 +884,16 @@ fn apply_pix_marker_with(
     emit_now: impl FnOnce(&Queue, PixOp),
 ) {
     crate::pix::log_marker("queue", &marker);
+    // The card's time by the title's events (`LARP_CARD_PASSES`): a
+    // queue's events are followed as the title calls them, and its
+    // submissions' lists go under the one open (`execute`).
+    if crate::cardzones::passes() && !this.is_null() {
+        match marker.kind {
+            crate::pix::EventKind::SetMarker => crate::cardzones::pass_marker(),
+            crate::pix::EventKind::BeginEvent => crate::cardzones::queue_event(this as usize, Some(&marker.name)),
+            crate::pix::EventKind::EndEvent => crate::cardzones::queue_event(this as usize, None),
+        }
+    }
     if !forward || this.is_null() {
         return;
     }

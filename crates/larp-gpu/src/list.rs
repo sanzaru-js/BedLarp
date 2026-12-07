@@ -142,12 +142,15 @@ struct List {
 struct OpenEvents {
     names: Vec<String>,
     overflow: u32,
+    /// With `crate::cardzones::passes`: the path of each open event.
+    passes: Vec<u32>,
 }
 
 impl OpenEvents {
     fn clear(&mut self) {
         self.names.clear();
         self.overflow = 0;
+        self.passes.clear();
     }
 }
 
@@ -2926,6 +2929,11 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 }
 
 fn replay_open_pix_if(list: &List, host: &crate::host::HostList, forward: bool) {
+    if crate::cardzones::passes()
+        && let Some(&pass) = list.open_events.lock().unwrap_or_else(|e| e.into_inner()).passes.last()
+    {
+        crate::cardzones::pass_resume(host, pass);
+    }
     if !forward {
         return;
     }
@@ -2945,7 +2953,10 @@ fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
 
 fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: bool) {
     crate::pix::log_marker("list", &marker);
-    if !forward || this.is_null() {
+    // The card's time by the title's events (`LARP_CARD_PASSES`): the
+    // events are followed whether they are forwarded or not.
+    let passes = crate::cardzones::passes();
+    if !(forward || passes) || this.is_null() {
         return;
     }
     // SAFETY: `this` is non-null and points to one of our live `List`s.
@@ -2954,14 +2965,28 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
         return;
     };
     match marker.kind {
-        crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
+        crate::pix::EventKind::SetMarker => {
+            if passes {
+                crate::cardzones::pass_marker();
+            }
+            if forward {
+                host.pix_set_marker(&marker.name);
+            }
+        }
         crate::pix::EventKind::BeginEvent => {
             let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
             if open.names.len() >= crate::pix::MAX_LIST_EVENT_DEPTH {
                 open.overflow = open.overflow.saturating_add(1);
                 return;
             }
-            host.pix_begin_event(&marker.name);
+            if forward {
+                host.pix_begin_event(&marker.name);
+            }
+            if passes {
+                let pass = crate::cardzones::pass_under(open.passes.last().copied().unwrap_or(0), &marker.name);
+                open.passes.push(pass);
+                crate::cardzones::pass_edge(host, pass, Some(open.passes.len() as u32));
+            }
             open.names.push(marker.name);
         }
         crate::pix::EventKind::EndEvent => {
@@ -2971,7 +2996,13 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
                 return;
             }
             if open.names.pop().is_some() {
-                host.pix_end_event();
+                if forward {
+                    host.pix_end_event();
+                }
+                if passes {
+                    open.passes.pop();
+                    crate::cardzones::pass_edge(host, open.passes.last().copied().unwrap_or(0), None);
+                }
             }
         }
     }

@@ -2611,6 +2611,53 @@ impl State {
         }
     }
 
+    /// The set of targets by size and formats, for the card's time by set
+    /// of targets (`crate::cardzones::targets`): "draws 3840x2160
+    /// RGBA16F+R11G11B10F, depth D32F".
+    fn targets_formats(&self) -> String {
+        let desc = |t: usize| {
+            // SAFETY: a live host texture.
+            crate::resource::host_resource(t as crate::object::This).map(|texture| unsafe { texture.GetDesc() })
+        };
+        let format = |f: i32| match f {
+            2 => "RGBA32F".to_owned(),
+            10 => "RGBA16F".to_owned(),
+            11 => "RGBA16".to_owned(),
+            16 => "RG32F".to_owned(),
+            24 => "RGB10A2".to_owned(),
+            26 => "R11G11B10F".to_owned(),
+            28 => "RGBA8".to_owned(),
+            29 => "RGBA8_SRGB".to_owned(),
+            34 => "RG16F".to_owned(),
+            35 => "RG16".to_owned(),
+            41 => "R32F".to_owned(),
+            49 => "RG8".to_owned(),
+            54 => "R16F".to_owned(),
+            56 => "R16".to_owned(),
+            61 => "R8".to_owned(),
+            87 => "BGRA8".to_owned(),
+            91 => "BGRA8_SRGB".to_owned(),
+            19 | 20 => "D32FS8".to_owned(),
+            39 | 40 => "D32F".to_owned(),
+            44 | 45 => "D24S8".to_owned(),
+            53 | 55 => "D16".to_owned(),
+            f => format!("format{f}"),
+        };
+        let first = self.targets.first().copied().or((self.depth != 0).then_some(self.depth)).and_then(|t| desc(t as usize));
+        let Some(first) = first else {
+            return "draws, no target".to_owned();
+        };
+        let colours: Vec<String> =
+            self.targets.iter().map(|&t| desc(t as usize).map_or("?".to_owned(), |d| format(d.Format.0))).collect();
+        let colours = if colours.is_empty() { "no colour".to_owned() } else { colours.join("+") };
+        let depth = match (self.depth != 0).then(|| desc(self.depth as usize)).flatten() {
+            Some(d) => format!(", depth {}", format(d.Format.0)),
+            None => String::new(),
+        };
+        let layers = if first.DepthOrArraySize > 1 { format!("x{}", first.DepthOrArraySize) } else { String::new() };
+        format!("draws {}x{}{layers} {colours}{depth}", first.Width, first.Height)
+    }
+
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
@@ -3054,6 +3101,13 @@ impl State {
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
             self.set_again(list);
+        }
+        if crate::cardzones::passes() {
+            if compute {
+                crate::cardzones::targets(list, 1, || "dispatches".to_owned());
+            } else {
+                crate::cardzones::targets(list, self.targets_key | 2, || self.targets_formats());
+            }
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
