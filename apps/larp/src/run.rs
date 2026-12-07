@@ -130,12 +130,21 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        if let Some(keys) = larp_hle::modules::gameinput::mnk::prompt_keys() {
+            larp_game::prompts::use_bound_keys(keys);
+        }
+        larp_game::prompts::use_printed_letters(
+            larp_hle::modules::gameinput::mnk::printed_letters(),
+        );
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
             _ if larp_hle::modules::gameinput::playstation_pad_present() => {
                 Some(larp_game::prompts::Style::PlayStation)
+            }
+            _ if larp_hle::modules::gameinput::mnk::enabled() => {
+                Some(larp_game::prompts::Style::KeyCaps)
             }
             _ => None,
         };
