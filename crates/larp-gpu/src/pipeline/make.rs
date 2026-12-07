@@ -121,6 +121,12 @@ impl Pending {
         &self.key
     }
 
+    /// The hashes of its shaders, `+` between them (for the log).
+    pub(super) fn hashes(&self) -> String {
+        let hashes: Vec<&str> = self.shaders.iter().map(|s| s.hash.as_str()).collect();
+        hashes.join("+")
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -1655,76 +1661,122 @@ fn worker_count() -> usize {
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
+        // Before any worker makes a pipeline.
+        super::guard::start();
         let mut running = false;
         let workers = worker_count();
+        WORKER_TOTAL.store(workers, Ordering::Relaxed);
         for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("larp-pipelines-{i}"))
-                .spawn(move || {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-                        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
-                    };
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    // A handle a title thread that waits can raise this one
-                    // by ([`raise_maker`]); kept open for the process's life.
-                    if let Some(slot) = WORKER_THREADS.get(i) {
-                        // SAFETY: this thread's own id.
-                        let own = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, GetCurrentThreadId()) };
-                        if let Ok(h) = own {
-                            slot.store(h.0 as usize, Ordering::Relaxed);
-                        }
-                    }
-                    // Lower still for the rest after a `drawn` hold, beside
-                    // the title's world ([`hold_drawn`]); `None` once a title
-                    // thread raised it ([`WORKER_RAISED`]).
-                    let mut lowest = Some(false);
-                    loop {
-                        let asked = Instant::now();
-                        let Some((p, of_rest)) = next(i, workers) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
-                            return;
-                        };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
-                        if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
-                            lowest = None;
-                        }
-                        if lowest != Some(low) {
-                            lowest = Some(low);
-                            let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                            // SAFETY: as above.
-                            unsafe {
-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
-                            }
-                        }
-                        if low {
-                            p.maker.store(i + 1, Ordering::Relaxed);
-                        }
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        p.maker.store(0, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished(&p);
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
-            }
+            running |= spawn_worker(i, workers);
         }
         running
     })
+}
+
+/// How many workers [`workers`] started (each one's [`role`] is by it).
+static WORKER_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Starts worker `i` of `workers`; whether it started.
+fn spawn_worker(i: usize, workers: usize) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(format!("larp-pipelines-{i}"))
+        .spawn(move || {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
+            };
+            // Below the title's own threads (loading, recording).
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            // A handle a title thread that waits can raise this one
+            // by ([`raise_maker`]); kept open for the process's life.
+            if let Some(slot) = WORKER_THREADS.get(i) {
+                // SAFETY: this thread's own id.
+                let own = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, GetCurrentThreadId()) };
+                if let Ok(h) = own {
+                    slot.store(h.0 as usize, Ordering::Relaxed);
+                }
+            }
+            // The driver's compiler crashing under this one is caught
+            // ([`worker_lost`]).
+            super::guard::worker(i);
+            // Lower still for the rest after a `drawn` hold, beside
+            // the title's world ([`hold_drawn`]); `None` once a title
+            // thread raised it ([`WORKER_RAISED`]).
+            let mut lowest = Some(false);
+            loop {
+                let asked = Instant::now();
+                let Some((p, of_rest)) = next(i, workers) else {
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
+                    return;
+                };
+                let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
+                    lowest = None;
+                }
+                if lowest != Some(low) {
+                    lowest = Some(low);
+                    let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                    // SAFETY: as above.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), priority);
+                    }
+                }
+                if low {
+                    p.maker.store(i + 1, Ordering::Relaxed);
+                }
+                let began = Instant::now();
+                BUSY.fetch_add(1, Ordering::Relaxed);
+                super::guard::making(i, Some(&p));
+                p.make();
+                super::guard::making(i, None);
+                BUSY.fetch_sub(1, Ordering::Relaxed);
+                p.maker.store(0, Ordering::Relaxed);
+                let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                finished(&p);
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            WORKERS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "host pipeline workers: one not started");
+            false
+        }
+    }
+}
+
+/// Worker `i` sleeps for good inside the driver's compiler (`super::guard`),
+/// with `p`, the pipeline it was making: `p` stands as not made, as one left
+/// out (its draws and dispatches are dropped, a title thread waiting for it
+/// goes on), the worker's part in the counts is given back as its loop would
+/// have after the making, and another worker takes its index (and so its
+/// role, [`role`]).
+pub(super) fn worker_lost(i: usize, p: Option<Arc<Pending>>) {
+    if let Some(p) = &p {
+        let _ = p.made.set(None);
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+        p.maker.store(0, Ordering::Relaxed);
+        finished(p);
+    }
+    WORKERS.fetch_sub(1, Ordering::Relaxed);
+    if spawn_worker(i, WORKER_TOTAL.load(Ordering::Relaxed)) {
+        tracing::info!(worker = i, "host pipeline workers: another takes the place of the one the driver's compiler crashed under");
+    } else {
+        tracing::warn!(worker = i, "host pipeline workers: none takes the place of the one the driver's compiler crashed under");
+    }
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to

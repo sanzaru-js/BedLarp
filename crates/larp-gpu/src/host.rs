@@ -14020,6 +14020,12 @@ impl Host {
             .map(|d| (d.VendorId, d.DeviceId))
     }
 
+    /// The host adapter's user-mode driver version as `CheckInterfaceSupport`
+    /// gives it (`crate::amdgen::driver_version` writes it out), if it says.
+    pub(crate) fn driver_umd(&self) -> Option<i64> {
+        self.adapter.as_ref().and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok())
+    }
+
     /// The host adapter's name as the driver gives it (for the performance
     /// panel); empty if the adapter cannot say.
     pub(crate) fn adapter_name(&self) -> String {

@@ -235,11 +235,15 @@ fn call(what: &'static str, name: &str) -> Call {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
+    // From here to the drop the driver has the pipeline: its compiler
+    // crashing on a worker is caught (`super::guard`).
+    super::guard::entering(name);
     Call(thread, since, zone)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
+        super::guard::left();
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -458,6 +462,12 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if super::guard::crashed_before(name) {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_ABORT,
+            "not created: the driver's compiler crashed on it before (compiler-crashes.txt in the pipeline cache)",
+        ));
+    }
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
