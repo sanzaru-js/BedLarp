@@ -359,6 +359,85 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+// Ported from ByBogdy/victory-bogdy 7b13016 / 58b24c9 (V1.2, GPL-3.0; `BOGDY_FF_DEDUPE`,
+// `crates/bogdy-gpu/src/draw.rs`), whose idea and call counts are from gamingwithhomie/larp
+// PR #1557 (GPL-3.0). Here a compute list (`crate::queues`) is never known to hold anything.
+/// Whether a fixed-function call the host list already holds is skipped
+/// (`State::set_viewports` and its kin: the title sets the same viewport,
+/// scissor, blend factor, stencil reference, depth bounds and topology again
+/// before most draws) and the depth-bounds call finds its command list
+/// interface once for the list (`HostList::list1`): `LARP_FF_DEDUPE=0`
+/// makes every call and asks for the interface at each, as before. Only a
+/// call that repeats what was set on this host list, with nothing set on it
+/// since by anything but the title, is skipped: the host list's state at
+/// every draw is the same either way (`ff_dedupe_tests`).
+pub(crate) fn ff_dedupe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FF_FORCE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FF_DEDUPE").map_or(true, |v| v.trim() != "0"))
+}
+
+// Tests: the switch's value for this thread, over the environment's.
+#[cfg(test)]
+thread_local! {
+    static FF_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where each fixed-function state stands in [`State::ff_known`].
+const FF_VIEWPORTS: u8 = 1;
+const FF_SCISSORS: u8 = 2;
+const FF_BLEND: u8 = 4;
+const FF_STENCIL: u8 = 8;
+const FF_BOUNDS: u8 = 16;
+const FF_TOPOLOGY: u8 = 32;
+
+/// Fixed-function calls skipped and made by title lists whose state was
+/// cleared so far ([`State::clear`] adds its list's two counts).
+static FF_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static FF_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Adds one list's counts; says the sums once, when enough calls were seen
+/// to tell what the switch saves.
+fn ff_counted(skipped: u32, made: u32) {
+    const SAID_AT: u64 = 2_000_000;
+    if skipped == 0 && made == 0 {
+        return;
+    }
+    let s = FF_SKIPPED.fetch_add(u64::from(skipped), Ordering::Relaxed) + u64::from(skipped);
+    let before = FF_MADE.fetch_add(u64::from(made), Ordering::Relaxed) + s - u64::from(skipped);
+    let now = before + u64::from(skipped) + u64::from(made);
+    if before < SAID_AT && now >= SAID_AT {
+        tracing::info!(
+            skipped = s,
+            made = now - s,
+            "fixed-function dedupe (LARP_FF_DEDUPE): calls the host list already held, and calls made"
+        );
+    }
+}
+
+/// Whether a call is skipped: the host list is known to hold the state
+/// (`known`, none with the switch off) and the title sets the same again.
+fn ff_skip(known: Option<bool>, same: impl FnOnce() -> bool) -> bool {
+    known == Some(true) && same()
+}
+
+/// Bit for bit: -0.0 is not 0.0 here, and a NaN is itself.
+fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
+    let bits = |v: &D3D12_VIEWPORT| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits);
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| bits(x) == bits(y))
+}
+
+fn same_bits(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        _ => false,
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -404,6 +483,16 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// `LARP_FF_DEDUPE`: which of the fixed-function states above (and the
+    /// topology) the host list known as `ff_list` ([`HostList::id`]) is
+    /// known to hold as kept here (`FF_*` bits): set by a call made on it,
+    /// none for another list, and none after [`State::set_again`] told it
+    /// the state afresh.
+    ff_known: u8,
+    ff_list: u64,
+    /// Calls skipped and made since [`State::clear`] (`ff_counted`).
+    ff_skipped: u32,
+    ff_made: u32,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2135,6 +2224,10 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            ff_known,
+            ff_list,
+            ff_skipped,
+            ff_made,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2193,6 +2286,9 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *ff_known = 0;
+        *ff_list = 0;
+        ff_counted(std::mem::take(ff_skipped), std::mem::take(ff_made));
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -2274,6 +2370,11 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        let known = self.ff_known_for(list, FF_TOPOLOGY);
+        if ff_skip(known, || self.topology_set && self.topology == topology) {
+            self.ff_skipped += 1;
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
         let host = match topology {
@@ -2289,11 +2390,14 @@ impl State {
         if list.compute() {
             return;
         }
+        #[cfg(test)]
+        ff_sent(|| format!("topology {host}"));
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        self.ff_made(known, FF_TOPOLOGY);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2614,30 +2718,97 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        let known = self.ff_known_for(list, FF_VIEWPORTS);
+        if ff_skip(known, || same_viewports(&self.viewports, viewports)) {
+            self.ff_skipped += 1;
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
+        self.ff_made(known, FF_VIEWPORTS);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        let known = self.ff_known_for(list, FF_SCISSORS);
+        if ff_skip(known, || self.scissors == rects) {
+            self.ff_skipped += 1;
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
+        self.ff_made(known, FF_SCISSORS);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        let known = self.ff_known_for(list, FF_BLEND);
+        if ff_skip(known, || same_bits(self.blend.as_ref().map(|f| &f[..]), factor.map(|f| &f[..]))) {
+            self.ff_skipped += 1;
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
+        // (The title's null factor is not kept, and so not set again after a cut, as before:
+        // it is never known to be held.)
+        if factor.is_some() {
+            self.ff_made(known, FF_BLEND);
+        } else {
+            self.ff_known &= !FF_BLEND;
+        }
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        let known = self.ff_known_for(list, FF_STENCIL);
+        if ff_skip(known, || self.stencil == Some(reference)) {
+            self.ff_skipped += 1;
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
+        self.ff_made(known, FF_STENCIL);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        let known = self.ff_known_for(list, FF_BOUNDS);
+        if ff_skip(known, || same_bits(self.depth_bounds.as_ref().map(|b| &b[..]), Some(&[min, max][..]))) {
+            self.ff_skipped += 1;
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
+        self.ff_made(known, FF_BOUNDS);
+    }
+
+    /// With `LARP_FF_DEDUPE` on (the default): whether the host list is
+    /// known to hold what the title set last for the state at `bit` of
+    /// [`State::ff_known`] (set only by a call made on this host list since
+    /// it was opened or told the title's state again); `None` with the switch
+    /// off.
+    fn ff_known_for(&mut self, list: &HostList, bit: u8) -> Option<bool> {
+        if !ff_dedupe() {
+            return None;
+        }
+        // A host list opened again, or another one: nothing is known of it.
+        let id = list.id();
+        if self.ff_list != id {
+            self.ff_list = id;
+            self.ff_known = 0;
+        }
+        // A compute list (`crate::queues`) is given none of this state: the
+        // title's is kept for the direct list that takes over.
+        // A pass of the layer's own left its state on the list, and the next
+        // bind sets the title's again: until then every call is made.
+        Some(self.ff_known & bit != 0 && !list.compute() && !list.pass_state_pending())
+    }
+
+    /// A call for the state at `bit` was made on the host list `known` was
+    /// asked for ([`State::ff_known_for`]): it holds what is kept here.
+    fn ff_made(&mut self, known: Option<bool>, bit: u8) {
+        if known.is_some() {
+            self.ff_known |= bit;
+            self.ff_made += 1;
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2681,6 +2852,10 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // Nothing is known of what the host list holds now (the pieces below
+        // that set it again say so for themselves).
+        self.ff_known = 0;
+        self.ff_list = list.id();
         // A compute list (`crate::queues`) holds none of the fixed-function
         // state below.
         if list.compute() {
@@ -2697,8 +2872,10 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
         }
+        let on = ff_dedupe();
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.ff_known |= if on { FF_VIEWPORTS } else { 0 };
         }
         if !self.scissors.is_empty() {
             let rects = std::mem::take(&mut self.scissors);
@@ -2706,13 +2883,22 @@ impl State {
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.ff_known |= if on { FF_BLEND } else { 0 };
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.ff_known |= if on { FF_STENCIL } else { 0 };
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.ff_known |= if on { FF_BOUNDS } else { 0 };
         }
+    }
+
+    /// Tests: what [`State::replay`] tells the new host list of the state.
+    #[cfg(test)]
+    fn replay_for_test(&mut self, list: &HostList) {
+        self.set_again(list);
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -7306,12 +7492,26 @@ impl CastUse {
     }
 }
 
+// Tests: the fixed-function calls sent to host lists on this thread, as
+// text, in order.
+#[cfg(test)]
+thread_local! {
+    static FF_SENT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn ff_sent(text: impl FnOnce() -> String) {
+    FF_SENT.with(|log| log.borrow_mut().push(text()));
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // (None on a compute list, `crate::queues`: kept for a draw.)
     if list.compute() {
         return;
     }
+    #[cfg(test)]
+    ff_sent(|| format!("viewports {:?}", viewports.iter().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits)).collect::<Vec<_>>()));
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
@@ -7320,6 +7520,8 @@ pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     if list.compute() {
         return;
     }
+    #[cfg(test)]
+    ff_sent(|| format!("scissors {:?}", rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect::<Vec<_>>()));
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
@@ -7328,6 +7530,8 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     if list.compute() {
         return;
     }
+    #[cfg(test)]
+    ff_sent(|| format!("blend {:?}", factor.map(|f| f.map(f32::to_bits))));
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
@@ -7338,6 +7542,8 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     if list.compute() {
         return;
     }
+    #[cfg(test)]
+    ff_sent(|| format!("stencil {reference}"));
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
@@ -7347,12 +7553,165 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if !list.compute()
-        && crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if list.compute() || !crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        return;
+    }
+    #[cfg(test)]
+    ff_sent(|| format!("bounds {} {}", min.to_bits(), max.to_bits()));
+    // The list's interface for depth bounds: found once for the list
+    // (`LARP_FF_DEDUPE`), not by a query at every call.
+    if ff_dedupe() {
+        if let Some(l1) = list.list1() {
+            // SAFETY: an open list on a device that supports depth bounds.
+            unsafe { l1.OMSetDepthBounds(min, max) };
+        }
+    } else if let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+/// `LARP_FF_DEDUPE`: the host list holds the same fixed-function state at
+/// every draw with the switch on as off, over runs of random sets, cuts to a
+/// new host list, passes of the layer's own that leave their state behind,
+/// and resets; and the switch on makes fewer calls.
+#[cfg(test)]
+mod ff_dedupe_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type Model = BTreeMap<String, String>;
+
+    fn viewport(w: f32) -> D3D12_VIEWPORT {
+        D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w, Height: w / 2.0, MinDepth: 0.0, MaxDepth: 1.0 }
+    }
+
+    fn rect(r: i32) -> RECT {
+        RECT { left: 0, top: 0, right: r, bottom: r }
+    }
+
+    /// What the host list holds after each draw of one run, and the calls made.
+    fn run(seed: u64, dedupe: bool, steps: usize) -> (Vec<Model>, usize) {
+        FF_FORCE.with(|f| f.set(Some(dedupe)));
+        FF_SENT.with(|log| log.borrow_mut().clear());
+        let host = crate::host::host().unwrap();
+        let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+        let viewports = [vec![], vec![viewport(1920.0)], vec![viewport(1920.0), viewport(640.0)], vec![viewport(1280.0)]];
+        let scissors = [vec![], vec![rect(1920)], vec![rect(640), rect(320)]];
+        let blends = [None, Some([0.5, 0.5, 0.5, 0.5]), Some([1.0, 1.0, 1.0, 1.0]), Some([0.0, 0.0, 0.0, 1.0]), Some([-0.0, 0.0, 0.0, 1.0])];
+        let stencils = [0u32, 1, 0x80];
+        let bounds = [(0.0f32, 1.0f32), (0.25, 0.75), (-0.0, 1.0)];
+        let topologies = [4u32, 5, 2, QUADS];
+        let mut state = Box::<State>::default();
+        let (mut at, mut seen) = (0usize, 0usize);
+        let (mut model, mut snapshots) = (Model::new(), Vec::new());
+        let mut rng = seed;
+        let mut next = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as usize
+        };
+        for _ in 0..steps {
+            let list = &lists[at];
+            match next() % 16 {
+                0 | 1 => state.set_viewports(list, &viewports[next() % viewports.len()]),
+                2 | 3 => state.set_scissors(list, &scissors[next() % scissors.len()]),
+                4 => state.set_blend_factor(list, blends[next() % blends.len()].as_ref()),
+                5 | 6 => state.set_stencil_ref(list, stencils[next() % stencils.len()]),
+                7 => {
+                    let (min, max) = bounds[next() % bounds.len()];
+                    state.set_depth_bounds(list, min, max);
+                }
+                8 | 9 => state.set_topology(list, topologies[next() % topologies.len()]),
+                // A pass of the layer's own leaves its viewport, scissor and topology.
+                10 => {
+                    list.leave_pass_state_for_test();
+                    for kind in ["viewports", "scissors", "topology"] {
+                        model.insert(kind.to_owned(), "foreign".to_owned());
+                    }
+                }
+                // The title's list is cut: a new host list continues it.
+                11 => {
+                    at ^= 1;
+                    model.clear();
+                    state.replay_for_test(&lists[at]);
+                }
+                // The title's list is reset (the host list reopened).
+                12 => {
+                    list.close();
+                    list.reset();
+                    state.clear();
+                    model.clear();
+                }
+                // A draw: what the bind does first, then what the list holds is noted.
+                _ => {
+                    if list.pass_state_left() {
+                        state.set_again(list);
+                    }
+                    FF_SENT.with(|log| {
+                        for line in &log.borrow()[seen..] {
+                            let kind = line.split(' ').next().unwrap().to_owned();
+                            model.insert(kind, line.clone());
+                        }
+                        seen = log.borrow().len();
+                    });
+                    snapshots.push(model.clone());
+                    continue;
+                }
+            }
+            FF_SENT.with(|log| {
+                for line in &log.borrow()[seen..] {
+                    let kind = line.split(' ').next().unwrap().to_owned();
+                    model.insert(kind, line.clone());
+                }
+                seen = log.borrow().len();
+            });
+        }
+        let made = FF_SENT.with(|log| log.borrow().len());
+        for list in &lists {
+            list.close();
+            list.release();
+        }
+        FF_FORCE.with(|f| f.set(None));
+        (snapshots, made)
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; real host lists, no title"]
+    fn the_host_list_holds_the_same_state_at_every_draw_with_the_switch_on_or_off() {
+        for seed in 1..=6 {
+            let (off, made_off) = run(seed, false, 3000);
+            let (on, made_on) = run(seed, true, 3000);
+            assert_eq!(off.len(), on.len());
+            for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+                assert_eq!(a, b, "seed {seed}, draw {i}");
+            }
+            assert!(!off.is_empty());
+            assert!(made_on < made_off, "seed {seed}: {made_on} calls with the switch on, {made_off} off");
+        }
+    }
+
+    #[test]
+    fn should_compare_floats_by_their_bits() {
+        assert!(same_bits(Some(&[0.0, 1.0]), Some(&[0.0, 1.0])));
+        assert!(!same_bits(Some(&[0.0]), Some(&[-0.0])));
+        assert!(!same_bits(Some(&[f32::NAN]), Some(&[1.0])));
+        assert!(same_bits(Some(&[f32::NAN]), Some(&[f32::NAN])));
+        assert!(same_bits(None, None));
+        assert!(!same_bits(None, Some(&[1.0])));
+        assert!(same_viewports(&[viewport(10.0)], &[viewport(10.0)]));
+        assert!(!same_viewports(&[viewport(10.0)], &[viewport(11.0)]));
+        assert!(!same_viewports(&[viewport(10.0)], &[]));
+    }
+
+    #[test]
+    fn should_skip_only_where_the_list_is_known_to_hold_the_value() {
+        // Switch off: never skipped.
+        assert!(!ff_skip(None, || true));
+        // Not known to be held: made, whatever the value.
+        assert!(!ff_skip(Some(false), || true));
+        // Known and the same: skipped; known and different: made.
+        assert!(ff_skip(Some(true), || true));
+        assert!(!ff_skip(Some(true), || false));
     }
 }
 

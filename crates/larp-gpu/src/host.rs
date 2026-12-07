@@ -2261,6 +2261,9 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// The list's interface for depth bounds, asked for once
+    /// ([`HostList::list1`], `LARP_FF_DEDUPE`).
+    list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -6632,6 +6635,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                list1: OnceLock::new(),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -10927,6 +10931,24 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// [`HostList::pass_state_left`] without taking it: the list holds the
+    /// pass's state now (`LARP_FF_DEDUPE` skips no call meanwhile).
+    pub(crate) fn pass_state_pending(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
+    }
+
+    /// Tests: the list holds a pass's state, as after [`HostList::twin_out`].
+    #[cfg(test)]
+    pub(crate) fn leave_pass_state_for_test(&self) {
+        self.pass_state.store(true, Ordering::Relaxed);
+    }
+
+    /// The list's `ID3D12GraphicsCommandList1` (depth bounds), found once
+    /// for the list instead of by a query at every call (`LARP_FF_DEDUPE`).
+    pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.list1.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
     /// At submission: the list that runs just before this one with the
