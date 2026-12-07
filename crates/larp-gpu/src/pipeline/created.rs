@@ -370,14 +370,9 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let count = new.len();
     disk.keys.extend(new.into_iter().map(|(key, _)| key));
     // A line each, appended; a line a kill cut short is a key no pipeline
-    // has, read and ignored.
-    let append_lines = |file: &str, keys: &[String]| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file))
-            .and_then(|mut f| f.write_all(keys.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes()))
-    };
+    // has, read and ignored, and the next append starts on a line of its own
+    // ([`append_keys`]).
+    let append_lines = |file: &str, keys: &[String]| append_keys(&dir.join(file), keys);
     if !new_quads.is_empty() {
         match append_lines(QUADS_FILE, &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
@@ -442,6 +437,29 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     Some(Ok((count, disk.keys.len())))
+}
+
+/// Appends `keys` to the list at `path`, a line each. A failed or cut-short
+/// write since the list was read may have left its last key without its
+/// newline: that is checked on every append, so the first new key is not
+/// glued to it.
+fn append_keys(path: &Path, keys: &[String]) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut batch = String::new();
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            batch.push('\n');
+        }
+    }
+    for key in keys {
+        batch.push_str(key);
+        batch.push('\n');
+    }
+    file.write_all(batch.as_bytes())
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
@@ -702,6 +720,23 @@ mod tests {
 
     fn keys(list: &[(String, u32)]) -> Vec<&str> {
         list.iter().map(|(key, _)| key.as_str()).collect()
+    }
+
+    #[test]
+    fn an_append_after_a_cut_short_key_starts_a_line_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("larp-append-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quads.txt");
+        let keys = ["first".to_owned(), "second".to_owned()];
+        for (before, after) in [("", "first\nsecond\n"), ("a", "a\nfirst\nsecond\n"), ("a\n", "a\nfirst\nsecond\n")] {
+            std::fs::write(&path, before).unwrap();
+            append_keys(&path, &keys).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        }
+        std::fs::remove_file(&path).unwrap();
+        append_keys(&path, &keys).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
