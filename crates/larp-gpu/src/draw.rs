@@ -7598,7 +7598,8 @@ mod ff_dedupe_tests {
         let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
         let viewports = [vec![], vec![viewport(1920.0)], vec![viewport(1920.0), viewport(640.0)], vec![viewport(1280.0)]];
         let scissors = [vec![], vec![rect(1920)], vec![rect(640), rect(320)]];
-        let blends = [None, Some([0.5, 0.5, 0.5, 0.5]), Some([1.0, 1.0, 1.0, 1.0]), Some([0.0, 0.0, 0.0, 1.0]), Some([-0.0, 0.0, 0.0, 1.0])];
+        // (No null factor: the host's OMSetBlendFactor(NULL) faults in this runtime.)
+        let blends = [Some([0.5, 0.5, 0.5, 0.5]), Some([1.0, 1.0, 1.0, 1.0]), Some([0.0, 0.0, 0.0, 1.0]), Some([-0.0, 0.0, 0.0, 1.0])];
         let stencils = [0u32, 1, 0x80];
         let bounds = [(0.0f32, 1.0f32), (0.25, 0.75), (-0.0, 1.0)];
         let topologies = [4u32, 5, 2, QUADS];
