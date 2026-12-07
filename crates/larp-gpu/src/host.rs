@@ -8246,7 +8246,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "a level read back");
                 Ok(())
             })()
         };
@@ -8402,7 +8402,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "the relay's fetch of card copies");
                 drop(waiting);
                 Ok(after)
             })()
@@ -12501,9 +12501,40 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        // Sasha's stall probe: the same wait, in 1 s slices. After 10 s it
+        // says where the card stands (once); a removed device ends the run.
+        let started = std::time::Instant::now();
+        let mut said = false;
+        loop {
+            // SAFETY: an event of ours.
+            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+                if said {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return;
+            }
+            let Some(host) = host() else {
+                continue;
+            };
+            if !said && started.elapsed() >= std::time::Duration::from_secs(10) {
+                said = true;
+                // SAFETY: plain queries.
+                let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                let sent = [host.signalled[0].load(Ordering::Acquire), host.signalled[1].load(Ordering::Acquire)];
+                tracing::warn!(
+                    what,
+                    graphics_done = done[0],
+                    compute_done = done[1],
+                    graphics_signalled = sent[0],
+                    compute_signalled = sent[1],
+                    "card wait: not ended after 10 s"
+                );
+            }
+            // SAFETY: a plain query.
+            if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+        }
     }
 }
 
