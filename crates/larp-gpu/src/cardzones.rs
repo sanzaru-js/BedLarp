@@ -87,8 +87,8 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -109,6 +109,16 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Whether the sums are also kept by the title's PIX events and by set of
+/// targets (`LARP_CARD_PASSES` set and not 0, with `LARP_CARD_TIMES`):
+/// the section "By the title's PIX events" below.
+pub(crate) fn passes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        times() && std::env::var("LARP_CARD_PASSES").is_ok_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -124,7 +134,13 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if passes() {
+        8191
+    } else if times() {
+        4095
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -173,6 +189,10 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// With [`passes`]: the title's PIX event open on the list here (a
+    /// path of [`TREE`], 0: none), and the set of targets ([`TARGETS`]).
+    pass: u32,
+    targets: u32,
 }
 
 #[derive(Default)]
@@ -200,6 +220,18 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// With [`passes`]: the title's PIX event open on the list now (a path
+    /// of [`TREE`], 0: none), [`pass_edge`].
+    pass: AtomicU32,
+    /// The event open on the title's queue when it was given the list
+    /// ([`under`]).
+    base: AtomicU32,
+    /// Whether the last edge was an event's end.
+    edge_end: AtomicBool,
+    /// The set of targets of the last draw ([`targets`]) and what it was
+    /// found by.
+    targets: AtomicU32,
+    targets_key: AtomicU64,
 }
 
 impl OnList {
@@ -213,6 +245,11 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.pass.store(0, Ordering::Relaxed);
+        self.base.store(0, Ordering::Relaxed);
+        self.edge_end.store(false, Ordering::Relaxed);
+        self.targets.store(0, Ordering::Relaxed);
+        self.targets_key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -305,7 +342,8 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    let (pass, targets) = (zones.pass.load(Ordering::Relaxed), zones.targets.load(Ordering::Relaxed));
+    m.marks.push(Mark { scope, name, pass, targets });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -434,6 +472,79 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             }
         }
     });
+}
+
+/// Lists of the layer's own that no flight lands (frame generation's:
+/// the generation and each picture's copy into the swap chain's buffer),
+/// sent to the graphics queue with a fence of their sender's signalled
+/// behind them: read at the next report once the fence has reached the
+/// value ([`foreign_landed`]). Without them their time on the card stood
+/// in the time between lists as if the card were idle.
+static FOREIGN: Mutex<Vec<(Layer, windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+
+/// At the start of `list`, an open list of the layer's own that is sent to
+/// the graphics queue by itself and that no flight lands: its first
+/// timestamp, under `name`. With the sums on only. [`foreign_close`] takes
+/// its last, [`foreign_sent`] keeps it until it has run.
+pub(crate) fn foreign(list: &ID3D12GraphicsCommandList, name: &'static str) -> Option<Layer> {
+    if !times() {
+        return None;
+    }
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let mut layer = match spare {
+        Some(layer) => layer,
+        None => {
+            let stamps = stamps(3)?;
+            let zones = OnList::default();
+            zones.marks().stamps = Some(stamps);
+            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+        }
+    };
+    layer.zones.reset();
+    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, true, None);
+    layer.sent = Sending::default();
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    Some(layer)
+}
+
+/// Before `list`, begun with [`foreign`], is closed: its last timestamp
+/// and the read-back; how it is sent is noted (it goes to the graphics
+/// queue right after its close).
+pub(crate) fn foreign_close(list: &ID3D12GraphicsCommandList, layer: &mut Layer) {
+    close_on(list, &layer.zones);
+    if let Some(host) = crate::host::host() {
+        layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+    }
+}
+
+/// `layer`'s list was sent with `fence` signalled at `value` behind it.
+pub(crate) fn foreign_sent(layer: Layer, fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+    FOREIGN.lock().unwrap_or_else(|e| e.into_inner()).push((layer, fence.clone(), value));
+}
+
+/// `layer`'s list did not run: its timestamps are used again.
+pub(crate) fn foreign_dropped(layer: Layer) {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
+}
+
+/// Before a report: the lists of [`FOREIGN`] the card has run are landed.
+fn foreign_landed() {
+    let mut waiting = FOREIGN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut done = Vec::new();
+    let mut i = 0;
+    while i < waiting.len() {
+        // SAFETY: a plain query of a fence.
+        if unsafe { waiting[i].1.GetCompletedValue() } >= waiting[i].2 {
+            done.push(waiting.remove(i).0);
+        } else {
+            i += 1;
+        }
+    }
+    drop(waiting);
+    for layer in &done {
+        landed_on(layer.queue, &layer.zones, layer.sent);
+    }
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
 
 /// A wait a host queue was told to make before it runs what is sent to it
@@ -633,6 +744,9 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
+        if passes() {
+            pass_sum(queue, zones.base.load(Ordering::Relaxed), &m.marks, t);
+        }
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -646,6 +760,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             end,
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
+            first: if trace().is_some() { m.marks[0].name.clone() } else { Cow::Borrowed("") },
+            marks: m.marks.len(),
         });
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
@@ -711,6 +827,104 @@ struct Span {
     end: u64,
     sent: Sending,
     last: Cow<'static, str>,
+    /// For the trace ([`trace`]): its first mark and how many it has.
+    first: Cow<'static, str>,
+    marks: usize,
+}
+
+/// `LARP_CARD_TRACE=<file>` (with `LARP_CARD_TIMES`): three of the reports
+/// (the 6th, 9th and 12th) also write 80 ms of both queues' lists and of
+/// what was sent to the queues ([`event`]) to the file, in the card's
+/// time: what stands in each stretch between two lists.
+fn trace() -> Option<&'static std::path::Path> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("LARP_CARD_TRACE").filter(|v| !v.is_empty() && times()).map(Into::into)).as_deref()
+}
+
+/// What was sent to the queues since the last report, for the trace: the
+/// queue's clock at the call, the queue, the thread and what.
+static EVENTS_LOG: Mutex<Vec<(u64, usize, u64, String)>> = Mutex::new(Vec::new());
+
+/// Something is sent to host queue `queue` now (a wait, a signal, lists,
+/// tile mappings, a present): noted for the trace.
+#[inline]
+pub(crate) fn event(queue: usize, what: impl FnOnce() -> String) {
+    if trace().is_none() {
+        return;
+    }
+    let Some((clock, _)) = crate::host::host().and_then(|h| h.queue_clock(queue)) else { return };
+    // SAFETY: a plain query.
+    let thread = u64::from(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+    EVENTS_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((clock, queue, thread, what()));
+}
+
+/// The trace of one report, before the spans are summed.
+fn trace_write() {
+    static REPORTS: AtomicU64 = AtomicU64::new(0);
+    let Some(file) = trace() else { return };
+    let events = std::mem::take(&mut *EVENTS_LOG.lock().unwrap_or_else(|e| e.into_inner()));
+    let n = REPORTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if ![6, 9, 12].contains(&n) {
+        return;
+    }
+    let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(0)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else { return };
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    let mut from = u64::MAX;
+    for queue in 0..2 {
+        let spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(lo), Some(hi)) = (spans.spans.iter().map(|s| s.start).min(), spans.spans.iter().map(|s| s.end).max()) {
+            from = from.min(lo + (hi - lo) / 3);
+        }
+    }
+    if from == u64::MAX {
+        return;
+    }
+    let to = from + hz * 80 / 1000;
+    let ms = |t: u64| (t as f64 - from as f64) * 1e3 / hz as f64;
+    for queue in 0..2 {
+        let spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<&Span> = spans.spans.iter().collect();
+        sorted.sort_unstable_by_key(|s| s.start);
+        let mut reach = 0;
+        for s in sorted {
+            if s.start >= from && s.start < to {
+                let gap = if reach != 0 && s.start > reach { ms(s.start) - ms(reach) } else { 0.0 };
+                rows.push((
+                    s.start,
+                    format!(
+                        "{:9.3} {} LIST  took {:7.3} gap-before {:6.3} sub {} sent-at {:9.3} behind {} marks {} [{} .. {}]",
+                        ms(s.start),
+                        ["G", "C"][queue],
+                        ms(s.end) - ms(s.start),
+                        gap,
+                        s.sent.submission,
+                        if s.sent.clock == 0 { f64::NAN } else { ms(s.sent.clock) },
+                        s.sent.behind,
+                        s.marks,
+                        s.first,
+                        s.last
+                    ),
+                ));
+            }
+            reach = reach.max(s.end);
+        }
+    }
+    // (Events up to 40 ms before the window: what the lists were sent with.)
+    for (clock, queue, thread, what) in events {
+        if clock + hz * 40 / 1000 >= from && clock < to {
+            rows.push((clock, format!("{:9.3} {} event thread {thread} {what}", ms(clock), ["G", "C"][queue])));
+        }
+    }
+    rows.sort_by_key(|r| r.0);
+    let mut text = format!("=== report {n}: 80 ms of the card's time, ms from the window's start ===\n");
+    for (_, row) in rows {
+        text.push_str(&row);
+        text.push('\n');
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = f.write_all(text.as_bytes());
+    }
 }
 
 /// A host queue's lists landed since the last report, and of those before
@@ -752,6 +966,9 @@ struct Gaps {
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
+    /// `inside` (0) and `sent` by the waits ahead (1 + `WAIT_` bits), by
+    /// the stretch's length: under 20 us, 100 us, 500 us, and longer.
+    sizes: [[Sum; 4]; 9],
 }
 
 impl Sum {
@@ -785,8 +1002,15 @@ fn between(queue: usize, late: u64) -> Gaps {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
+            let size = |ticks: u64| match ticks {
+                t if t < late / 50 => 0,
+                t if t < late / 10 => 1,
+                t if t < late / 2 => 2,
+                _ => 3,
+            };
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
                 gaps.inside.add(gap);
+                gaps.sizes[0][size(gap)].add(gap);
                 gap
             } else if s.sent.clock == 0 {
                 gaps.unknown.add(gap);
@@ -797,6 +1021,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
+                gaps.sizes[1 + behind][size(s.start - cut)].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
@@ -833,6 +1058,8 @@ pub(crate) fn report() {
     if !times() {
         return;
     }
+    foreign_landed();
+    trace_write();
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -844,6 +1071,10 @@ pub(crate) fn report() {
     // On the graphics queue, the time a list was the queue's and not begun,
     // by the last kind of work before it: all of them.
     let mut afters: Vec<String> = Vec::new();
+    // The time between lists by the stretches' lengths.
+    let mut sized: Vec<String> = Vec::new();
+    // With `passes`: per queue its sums by event, in ms.
+    let mut by_pass: Vec<PassMs> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -854,6 +1085,10 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        if passes() {
+            let sums = std::mem::take(&mut *PASS_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+            by_pass.push(PassMs::new(queue, sums, &ms, frames, ms(gaps.all.ticks) / frames));
+        }
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
@@ -871,6 +1106,17 @@ pub(crate) fn report() {
                 all.push((ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), name));
             }
         };
+        for (class, sizes) in gaps.sizes.iter().enumerate() {
+            if sizes.iter().any(|s| s.stretches > 0) {
+                let name = if class == 0 { "lists of one submission" } else { behind_name(class as u8 - 1) };
+                let parts: Vec<String> = sizes
+                    .iter()
+                    .zip(["under 20 us", "under 100 us", "under 500 us", "longer"])
+                    .map(|(s, size)| format!("{size} {:.3} ms in {:.1}", ms(s.ticks) / frames, s.stretches as f64 / frames))
+                    .collect();
+                sized.push(format!("{name}{tag}: {}", parts.join(", ")));
+            }
+        }
         gap(gaps.all, format!("{BETWEEN}{tag}"));
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
@@ -947,10 +1193,19 @@ pub(crate) fn report() {
         layers.join("; "),
         afters.join("; ")
     );
+    if passes() {
+        passes_report(by_pass, frames);
+    }
     crate::framewaits::report(frames);
     crate::queues::lists_report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    if !sized.is_empty() {
+        tracing::info!(
+            "the time between lists by the stretch's length (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
+            sized.join("; ")
+        );
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -1000,5 +1255,533 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+// By the title's PIX events (`LARP_CARD_PASSES`, [`passes`]).
+//
+// The title names its render passes with PIX events on its lists
+// (`BeginEvent`/`EndEvent`, decoded by `crate::pix`) and, some titles, on
+// its queues around its submissions. With the switch on, each event open
+// on a list is a path of [`TREE`] ("Frame/Shadows/Cascade0"), every mark
+// carries the path open where it was taken, and a landed list's stretches
+// are also summed by path ([`pass_sum`]), under the path open on the
+// title's queue when it was given the list ([`under`]).
+//
+// An event's begin and end take a mark of their own ([`pass_edge`]), so a
+// stretch never spans an event's edge: the clears, copies and barriers the
+// title records in an event before its first draw are the event's. An
+// edge with no draw or dispatch since the edge before takes no second
+// timestamp unless the two are one event's begin and end (an event of
+// copies or clears alone is timed).
+//
+// Marks also carry the set of targets of their draws ([`targets`]): the
+// grouping that is left when a title names no events.
+
+/// A path of events: its last name under its parent path.
+struct Node {
+    parent: u32,
+    name: Box<str>,
+    children: std::collections::HashMap<Box<str>, u32>,
+}
+
+/// The paths of events seen, by number; 0 is no event.
+static TREE: RwLock<Vec<Node>> = RwLock::new(Vec::new());
+
+/// Paths kept at most: an event past them goes under its parent.
+const PATHS: usize = 8192;
+
+/// The path of an event named `name` begun under the path `parent`.
+pub(crate) fn pass_under(parent: u32, name: &str) -> u32 {
+    let name = name.trim();
+    let name = if name.is_empty() { "(unnamed)" } else { name };
+    let name = match name.char_indices().nth(80) {
+        Some((at, _)) => &name[..at],
+        None => name,
+    };
+    {
+        let tree = TREE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = tree.get(parent as usize).and_then(|n| n.children.get(name)) {
+            return id;
+        }
+    }
+    let mut tree = TREE.write().unwrap_or_else(|e| e.into_inner());
+    if tree.is_empty() {
+        tree.push(Node { parent: 0, name: "".into(), children: Default::default() });
+    }
+    if let Some(&id) = tree[parent as usize].children.get(name) {
+        return id;
+    }
+    if tree.len() >= PATHS {
+        return parent;
+    }
+    let id = tree.len() as u32;
+    tree.push(Node { parent, name: name.into(), children: Default::default() });
+    tree[parent as usize].children.insert(name.into(), id);
+    id
+}
+
+/// The names of path `id`, outermost first.
+fn pass_names(tree: &[Node], mut id: u32) -> Vec<&str> {
+    let mut names = Vec::new();
+    while id != 0 && (id as usize) < tree.len() {
+        names.push(&*tree[id as usize].name);
+        id = tree[id as usize].parent;
+    }
+    names.reverse();
+    names
+}
+
+/// Path `pass` of a list under path `base` of its queue.
+fn pass_join(base: u32, pass: u32) -> u32 {
+    if base == 0 || pass == 0 {
+        return base | pass;
+    }
+    let names: Vec<String> = {
+        let tree = TREE.read().unwrap_or_else(|e| e.into_inner());
+        pass_names(&tree, pass).into_iter().map(str::to_owned).collect()
+    };
+    names.iter().fold(base, |under, name| pass_under(under, name))
+}
+
+/// Events begun on lists and on queues, and markers set, since the last
+/// report; the deepest nesting seen.
+static EVENTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DEEPEST: AtomicU32 = AtomicU32::new(0);
+
+/// The title's calls of a PIX method on a list or queue that hold a name
+/// or a timing marker (set marker, begin event, GPU marker, timing
+/// marker), decoded or not: since the last report, and since the start.
+static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title called one.
+#[inline]
+pub(crate) fn pix_called() {
+    if passes() {
+        CALLS[0].fetch_add(1, Ordering::Relaxed);
+        CALLS[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What dispatches go under by set of targets until their program is
+/// known to write a texture ([`writes`]).
+pub(crate) const DISPATCHES: &str = "dispatches";
+
+/// By program (a mark's name): the first texture it was seen to write
+/// with unordered access, as "dispatches writing 2224x1248 RGBA16F".
+static WRITES: RwLock<Option<std::collections::HashMap<String, String>>> = RwLock::new(None);
+
+/// The work last marked on `list` binds a texture for unordered access,
+/// described by `texture`: a dispatch's program is noted with the first
+/// such texture, and its time by set of targets goes under it.
+pub(crate) fn writes(list: &HostList, texture: impl FnOnce() -> String) {
+    let marks = list.zones.marks();
+    let Some(mark) = marks.marks.last().filter(|m| !m.name.starts_with(DRAWS) && !m.name.starts_with("layer: ")) else {
+        return;
+    };
+    if WRITES.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains_key(mark.name.as_ref())) {
+        return;
+    }
+    let group = format!("{DISPATCHES} writing {}", texture());
+    WRITES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .entry(mark.name.as_ref().to_owned())
+        .or_insert(group);
+}
+
+/// The title set a PIX marker (no event) on a list or queue.
+pub(crate) fn pass_marker() {
+    EVENTS[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// What an edge's mark is named: its stretch is what the title recorded
+/// from an event's begin or end to the next draw or dispatch.
+const EDGE: &str = "PIX event begin or end, before a draw or dispatch";
+
+/// The title began (`begin`, `depth` deep) or ended an event on `list`:
+/// `pass` is the path open from here on. Also for the events still open
+/// where a list goes on in a new host list. With [`passes`] only.
+pub(crate) fn pass_edge(list: &HostList, pass: u32, begin: Option<u32>) {
+    let zones = &list.zones;
+    if let Some(depth) = begin {
+        EVENTS[0].fetch_add(1, Ordering::Relaxed);
+        DEEPEST.fetch_max(depth, Ordering::Relaxed);
+    }
+    zones.pass.store(pass, Ordering::Relaxed);
+    let key = EDGE.as_ptr() as u64 | 1;
+    let ended = zones.edge_end.swap(begin.is_none(), Ordering::Relaxed);
+    if zones.key.load(Ordering::Relaxed) == key && (ended || begin.is_some()) {
+        // Nothing drawn since the last edge: its mark is this path's.
+        if let Some(last) = zones.marks().marks.last_mut() {
+            last.pass = pass;
+            return;
+        }
+    }
+    marked(&list.list, zones, key, SCOPE.get(), Cow::Borrowed(EDGE));
+}
+
+/// A list goes on in the new host list `list` with the event of path
+/// `pass` open: what the list took so far (its start) is the event's.
+pub(crate) fn pass_resume(list: &HostList, pass: u32) {
+    list.zones.pass.store(pass, Ordering::Relaxed);
+    if let Some(last) = list.zones.marks().marks.last_mut() {
+        last.pass = pass;
+    }
+}
+
+/// The events open on the title's queues, by queue.
+static QUEUE_EVENTS: Mutex<Vec<(usize, Vec<u32>)>> = Mutex::new(Vec::new());
+/// Whether any queue ever had one.
+static QUEUE_EVENTS_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// The title began an event named `name` on its queue `queue`, or ended
+/// one (`None`).
+pub(crate) fn queue_event(queue: usize, name: Option<&str>) {
+    QUEUE_EVENTS_SEEN.store(true, Ordering::Relaxed);
+    let mut queues = QUEUE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match queues.iter().position(|(q, _)| *q == queue) {
+        Some(at) => at,
+        None => {
+            queues.push((queue, Vec::new()));
+            queues.len() - 1
+        }
+    };
+    let open = &mut queues[at].1;
+    match name {
+        Some(name) => {
+            EVENTS[1].fetch_add(1, Ordering::Relaxed);
+            if open.len() < 64 {
+                open.push(pass_under(open.last().copied().unwrap_or(0), name));
+            }
+        }
+        None => {
+            open.pop();
+        }
+    }
+}
+
+/// The title's queue `queue` is given `list`: its events are under the
+/// one open on the queue.
+pub(crate) fn under<'a>(queue: usize, lists: impl FnOnce() -> Vec<&'a HostList>) {
+    if !QUEUE_EVENTS_SEEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let base = {
+        let queues = QUEUE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        queues.iter().find(|(q, _)| *q == queue).and_then(|(_, open)| open.last().copied()).unwrap_or(0)
+    };
+    if base != 0 {
+        for list in lists() {
+            list.zones.base.store(base, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The sets of targets seen: their names by number (0: none), and the
+/// number by name and by key.
+#[derive(Default)]
+struct TargetSets {
+    names: Vec<String>,
+    by_name: std::collections::HashMap<String, u32>,
+    by_key: std::collections::HashMap<u64, u32>,
+}
+static TARGETS: Mutex<Option<TargetSets>> = Mutex::new(None);
+
+/// Before a draw into the set of targets `key` (not 0), or a dispatch
+/// (one key for all), is marked on `list`: a new mark if the set is
+/// another, named by `name`. With [`passes`] only.
+#[inline(always)]
+pub(crate) fn targets(list: &HostList, key: u64, name: impl FnOnce() -> String) {
+    let zones = &list.zones;
+    if zones.targets_key.load(Ordering::Relaxed) == key {
+        return;
+    }
+    zones.targets_key.store(key, Ordering::Relaxed);
+    let mut sets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let sets = sets.get_or_insert_with(|| TargetSets { names: vec![String::new()], ..Default::default() });
+    let id = match sets.by_key.get(&key) {
+        Some(&id) => id,
+        None => {
+            let name = name();
+            let id = match sets.by_name.get(&name) {
+                Some(&id) => id,
+                None => {
+                    let id = sets.names.len() as u32;
+                    sets.names.push(name.clone());
+                    sets.by_name.insert(name, id);
+                    id
+                }
+            };
+            // (Keys are of the targets' addresses: transient ones add up.)
+            if sets.by_key.len() >= 16384 {
+                sets.by_key.clear();
+            }
+            sets.by_key.insert(key, id);
+            id
+        }
+    };
+    zones.targets.store(id, Ordering::Relaxed);
+    zones.key.store(0, Ordering::Relaxed);
+}
+
+/// The path that stands for the lists of the layer's own.
+const LAYER_PASS: u32 = u32::MAX;
+
+/// The sums by event of one host queue since the last report.
+#[derive(Default)]
+struct PassSums {
+    /// By path: the stretches taken with it innermost.
+    own: std::collections::HashMap<u32, Sum>,
+    /// By path, the same by the marks' names (ticks).
+    kinds: std::collections::HashMap<u32, std::collections::HashMap<String, u64>>,
+    /// By set of targets (dispatches by the texture their program
+    /// writes, [`writes`]), with the same by the marks' names (ticks).
+    targets: std::collections::HashMap<String, (Sum, std::collections::HashMap<String, u64>)>,
+}
+
+static PASS_SUMS: [Mutex<Option<PassSums>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// Adds a landed list's stretches to the sums by event of `queue`; `base`
+/// is the path its queue had open.
+fn pass_sum(queue: usize, base: u32, marks: &[Mark], t: &[u64]) {
+    let mut sums = PASS_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let sums = sums.get_or_insert_with(Default::default);
+    let mut joined = (0, base);
+    let names = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let writes = WRITES.read().unwrap_or_else(|e| e.into_inner());
+    for (k, mark) in marks.iter().enumerate() {
+        let ticks = t[k + 1].saturating_sub(t[k]);
+        // (Work of the layer's own inside an event of the title's stays the event's.)
+        let layer = mark.pass == 0 && base == 0 && mark.name.starts_with("layer: ");
+        let pass = if layer {
+            LAYER_PASS
+        } else {
+            if joined.0 != mark.pass {
+                joined = (mark.pass, pass_join(base, mark.pass));
+            }
+            joined.1
+        };
+        let s = sums.own.entry(pass).or_default();
+        s.stretches += 1;
+        s.ticks += ticks;
+        s.longest = s.longest.max(ticks);
+        let kinds = sums.kinds.entry(pass).or_default();
+        match kinds.get_mut(mark.name.as_ref()) {
+            Some(k) => *k += ticks,
+            None => {
+                kinds.insert(mark.name.as_ref().to_owned(), ticks);
+            }
+        }
+        if !layer {
+            let set = match names.as_ref().and_then(|t| t.names.get(mark.targets as usize)).filter(|_| mark.targets != 0) {
+                Some(name) if name == DISPATCHES => {
+                    writes.as_ref().and_then(|w| w.get(mark.name.as_ref())).map_or(DISPATCHES, String::as_str)
+                }
+                Some(name) => name.as_str(),
+                None => "(before a draw or dispatch)",
+            };
+            if !sums.targets.contains_key(set) {
+                sums.targets.insert(set.to_owned(), Default::default());
+            }
+            let (s, kinds) = sums.targets.get_mut(set).expect("just put there");
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+            match kinds.get_mut(mark.name.as_ref()) {
+                Some(k) => *k += ticks,
+                None => {
+                    kinds.insert(mark.name.as_ref().to_owned(), ticks);
+                }
+            }
+        }
+    }
+}
+
+/// One queue's sums by event for a report, in ms a frame.
+struct PassMs {
+    queue: usize,
+    /// By path: ms, stretches a frame, longest stretch in ms.
+    own: Vec<(u32, f64, f64, f64)>,
+    kinds: std::collections::HashMap<u32, Vec<(String, f64)>>,
+    /// By set of targets: the same figures, and its heaviest kinds.
+    targets: Vec<(String, f64, f64, f64, Vec<(String, f64)>)>,
+    between: f64,
+}
+
+impl PassMs {
+    fn new(queue: usize, sums: Option<PassSums>, ms: &dyn Fn(u64) -> f64, frames: f64, between: f64) -> Self {
+        let sums = sums.unwrap_or_default();
+        let figures = |(id, s): (u32, Sum)| (id, ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest));
+        let heaviest = |kinds: std::collections::HashMap<String, u64>, count: usize| {
+            let mut kinds: Vec<(String, f64)> = kinds.into_iter().map(|(n, t)| (n, ms(t) / frames)).collect();
+            kinds.sort_by(|a, b| b.1.total_cmp(&a.1));
+            kinds.truncate(count);
+            kinds
+        };
+        PassMs {
+            queue,
+            own: sums.own.into_iter().map(figures).collect(),
+            kinds: sums.kinds.into_iter().map(|(id, kinds)| (id, heaviest(kinds, 3))).collect(),
+            targets: sums
+                .targets
+                .into_iter()
+                .map(|(name, (s, kinds))| {
+                    (name, ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), heaviest(kinds, 4))
+                })
+                .collect(),
+            between,
+        }
+    }
+}
+
+/// With [`passes`], behind the card's time by what ran: the same time by
+/// the title's PIX events, per queue. First how many events the title
+/// began a frame and each queue's time in events, in none, in the layer's
+/// own lists and between lists; then the heaviest thirty events with what
+/// is nested in them; then the heaviest thirty by the innermost event
+/// alone, each with its three heaviest kinds of work; then the heaviest
+/// twenty sets of targets.
+fn passes_report(queues: Vec<PassMs>, frames: f64) {
+    let tree = TREE.read().unwrap_or_else(|e| e.into_inner());
+    let path = |id: u32| match id {
+        0 => "(no event)".to_owned(),
+        LAYER_PASS => "(the layer's own lists)".to_owned(),
+        id => pass_names(&tree, id).join("/"),
+    };
+    let events: Vec<f64> = EVENTS.iter().map(|e| e.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let mut totals: Vec<String> = Vec::new();
+    // Path, ms with what is nested, own ms, stretches a frame, longest.
+    let mut nested: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    let mut innermost: Vec<(f64, String)> = Vec::new();
+    let mut sets: Vec<(f64, String)> = Vec::new();
+    let mut bench: Vec<(String, f64)> = Vec::new();
+    for q in &queues {
+        let tag = ["", " (compute queue)"][q.queue];
+        let of = |id: u32| q.own.iter().find(|o| o.0 == id).map_or(0.0, |o| o.1);
+        let (none, layer) = (of(0), of(LAYER_PASS));
+        let all: f64 = q.own.iter().map(|o| o.1).sum();
+        totals.push(format!(
+            "{} queue {:.2} ms in events, {none:.2} in no event, {layer:.2} in the layer's own lists, {:.2} between lists (the card idle, or lists that take no timestamps)",
+            ["graphics", "compute"][q.queue],
+            all - none - layer,
+            q.between
+        ));
+        bench.push((format!("(no event){tag}"), none));
+        bench.push((format!("(the layer's own lists){tag}"), layer));
+        bench.push((format!("(between lists){tag}"), q.between));
+        // With what is nested: each path's own figures go to its parents.
+        let mut with: std::collections::HashMap<u32, (f64, f64, f64, f64)> = Default::default();
+        for &(id, ms, n, longest) in &q.own {
+            if id == 0 || id == LAYER_PASS {
+                continue;
+            }
+            with.entry(id).or_default().1 = ms;
+            let mut at = id;
+            while at != 0 && (at as usize) < tree.len() {
+                let w = with.entry(at).or_default();
+                (w.0, w.2, w.3) = (w.0 + ms, w.2 + n, w.3.max(longest));
+                at = tree[at as usize].parent;
+            }
+        }
+        for (id, (ms, own, n, longest)) in with {
+            nested.push((format!("{}{tag}", path(id)), ms, own, n, longest));
+        }
+        for &(id, ms, n, longest) in &q.own {
+            let kinds: Vec<String> =
+                q.kinds.get(&id).into_iter().flatten().map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+            innermost.push((ms, format!("{}{tag} {ms:.3} ({n:.1}, {longest:.3}) [{}]", path(id), kinds.join(", "))));
+        }
+        for (name, ms, n, longest, kinds) in &q.targets {
+            let kinds: Vec<String> = kinds.iter().map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+            sets.push((*ms, format!("{name}{tag} {ms:.3} ({n:.1}, {longest:.3}) [{}]", kinds.join(", "))));
+        }
+    }
+    nested.sort_by(|a, b| b.1.total_cmp(&a.1));
+    innermost.sort_by(|a, b| b.0.total_cmp(&a.0));
+    sets.sort_by(|a, b| b.0.total_cmp(&a.0));
+    bench.extend(nested.iter().take(60).map(|n| (n.0.clone(), n.1)));
+    // (No event at all: the sets of targets stand for the passes.)
+    if nested.is_empty() {
+        for q in &queues {
+            let tag = ["", " (compute queue)"][q.queue];
+            bench.extend(q.targets.iter().map(|t| (format!("{}{tag}", t.0), t.1)));
+        }
+    }
+    crate::bench::passes(&bench, frames);
+    let paths = tree.len().saturating_sub(1);
+    let calls = (CALLS[0].swap(0, Ordering::Relaxed) as f64 / frames, CALLS[1].load(Ordering::Relaxed));
+    let said = if events[0] + events[1] == 0.0 && nested.is_empty() {
+        "the title began NO PIX event on a list or queue in these frames (see the sets of targets); "
+    } else {
+        ""
+    };
+    tracing::info!(
+        "the card's time by the title's PIX events (LARP_CARD_PASSES), per frame over {frames:.0} frames: {said}{:.1} calls of the title's with a PIX name or timing marker ({} since the start), {:.1} events begun on lists, {:.1} on queues, {:.1} markers set, nested {} deep at most, {paths} event paths so far; {}; the heaviest thirty events with what is nested in them, as ms a frame (of it the event's own, nothing nested; stretches a frame; the longest stretch in ms): {}",
+        calls.0,
+        calls.1,
+        events[0],
+        events[1],
+        events[2],
+        DEEPEST.load(Ordering::Relaxed),
+        totals.join("; "),
+        nested
+            .iter()
+            .take(30)
+            .map(|(name, ms, own, n, longest)| format!("{name} {ms:.3} (own {own:.3}; {n:.1}; {longest:.3})"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    tracing::info!(
+        "the card's time by innermost PIX event (LARP_CARD_PASSES), the heaviest thirty of {} as ms a frame (stretches a frame, the longest stretch in ms) [its three heaviest kinds of work]: {}",
+        innermost.len(),
+        innermost.iter().take(30).map(|i| i.1.as_str()).collect::<Vec<_>>().join("; ")
+    );
+    tracing::info!(
+        "the card's time by set of targets (LARP_CARD_PASSES; dispatches by the first texture their program was seen to write), the heaviest thirty of {} as ms a frame (stretches a frame, the longest stretch in ms) [its four heaviest kinds of work]: {}",
+        sets.len(),
+        sets.iter().take(30).map(|i| i.1.as_str()).collect::<Vec<_>>().join("; ")
+    );
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+
+    #[test]
+    fn event_paths_nest_are_found_again_and_join_under_a_queues_path() {
+        let frame = pass_under(0, "test: Frame");
+        let shadows = pass_under(frame, " Shadows ");
+        assert_ne!(frame, 0);
+        assert_ne!(shadows, frame);
+        assert_eq!(pass_under(frame, "Shadows"), shadows);
+        assert_eq!(pass_under(0, ""), pass_under(0, "(unnamed)"));
+        {
+            let tree = TREE.read().unwrap();
+            assert_eq!(pass_names(&tree, shadows), ["test: Frame", "Shadows"]);
+            assert!(pass_names(&tree, 0).is_empty());
+        }
+        let queue = pass_under(0, "test: Queue");
+        let joined = pass_join(queue, shadows);
+        assert_eq!(pass_names(&TREE.read().unwrap(), joined), ["test: Queue", "test: Frame", "Shadows"]);
+        assert_eq!(pass_join(queue, shadows), joined);
+        assert_eq!(pass_join(0, shadows), shadows);
+        assert_eq!(pass_join(queue, 0), queue);
+    }
+
+    #[test]
+    fn a_queues_events_nest_and_end() {
+        let queue = 0x7e57_0001;
+        queue_event(queue, Some("test: Outer"));
+        queue_event(queue, Some("Inner"));
+        let open = |q: usize| QUEUE_EVENTS.lock().unwrap().iter().find(|(x, _)| *x == q).map(|(_, o)| o.clone()).unwrap();
+        let both = open(queue);
+        assert_eq!(pass_names(&TREE.read().unwrap(), both[1]), ["test: Outer", "Inner"]);
+        queue_event(queue, None);
+        assert_eq!(open(queue), [both[0]]);
+        queue_event(queue, None);
+        queue_event(queue, None);
+        assert!(open(queue).is_empty());
     }
 }

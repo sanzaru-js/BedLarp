@@ -132,10 +132,29 @@ pub(crate) fn async_compute() -> bool {
 pub(crate) fn fewer_lists() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_FEWER_LISTS").is_some_and(|v| v == "1");
-        tracing::info!(on, "host lists: the title's host lists with nothing for the card are left out (LARP_FEWER_LISTS)");
+        let on = fewer_lists_on(GRAPHICS) || fewer_lists_on(COMPUTE);
+        tracing::info!(
+            on,
+            graphics = fewer_lists_on(GRAPHICS),
+            compute = fewer_lists_on(COMPUTE),
+            "host lists: the title's host lists with nothing for the card are left out (LARP_FEWER_LISTS)"
+        );
         on
     })
+}
+
+/// [`fewer_lists`] for the submissions of host queue `queue`:
+/// `LARP_FEWER_LISTS=1` is both queues, `graphics` and `compute` one of
+/// them. (To find by eye which queue's lists a picture that changes with
+/// the switch needs: the player's clothes were seen black with it on.)
+pub(crate) fn fewer_lists_on(queue: usize) -> bool {
+    static ON: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    ON.get_or_init(|| match std::env::var("LARP_FEWER_LISTS").as_deref() {
+        Ok("1") => [true, true],
+        Ok("graphics") => [true, false],
+        Ok("compute") => [false, true],
+        _ => [false, false],
+    })[queue]
 }
 
 /// Whether the title's host lists are looked at for [`title_list`]: with
@@ -222,7 +241,7 @@ static REFUSED_KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::ne
 /// here on: they are direct lists again and their submissions run on the
 /// graphics queue ([`execute_title`]). Said once per kind; counted.
 pub(crate) fn refused(what: &'static str) {
-    COUNTS[REFUSED].fetch_add(1, Relaxed);
+    COUNTS_ASYNC[REFUSED].fetch_add(1, Relaxed);
     let first = {
         let mut kinds = REFUSED_KINDS.lock().unwrap_or_else(|e| e.into_inner());
         let first = !kinds.contains(&what);
@@ -324,7 +343,7 @@ static SWITCHED_KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::n
 /// before a command of kind `what` (`crate::list::direct_for`): counted,
 /// said once per kind.
 pub(crate) fn switched(what: &'static str) {
-    COUNTS[SWITCHED].fetch_add(1, Relaxed);
+    COUNTS_ASYNC[SWITCHED].fetch_add(1, Relaxed);
     let mut kinds = SWITCHED_KINDS.lock().unwrap_or_else(|e| e.into_inner());
     if !kinds.contains(&what) {
         kinds.push(what);
@@ -397,7 +416,6 @@ const SPLIT: usize = 2;
 const REFUSED: usize = 3;
 const SWITCHED: usize = 4;
 static COUNTS_ASYNC: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-use COUNTS_ASYNC as COUNTS;
 /// The graphics queue's fence value behind the last fallback submission of
 /// the title's compute queues: their later submissions on the compute queue
 /// go behind it, as the title's compute queues run in order.
@@ -410,7 +428,7 @@ static TOTALS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// The count line of async compute, at most every 5 s, and the first time
 /// each kind of submission is seen.
 fn count_submission(what: usize) {
-    if COUNTS[what].fetch_add(1, Relaxed) == 0 && TOTALS[what].load(Relaxed) == 0 {
+    if COUNTS_ASYNC[what].fetch_add(1, Relaxed) == 0 && TOTALS[what].load(Relaxed) == 0 {
         match what {
             ASYNC => tracing::info!("async compute: the first title compute submission runs on the compute queue"),
             FALLBACK => tracing::info!("async compute: a title compute submission runs on the graphics queue (its lists are direct)"),
@@ -421,7 +439,7 @@ fn count_submission(what: usize) {
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let at = LINE_AT.load(Relaxed);
     if now >= at + 5000 && LINE_AT.compare_exchange(at, now, Relaxed, Relaxed).is_ok() {
-        let window = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+        let window = COUNTS_ASYNC.each_ref().map(|c| c.swap(0, Relaxed));
         let totals: Vec<u64> = TOTALS.iter().zip(window).map(|(t, w)| t.fetch_add(w, Relaxed) + w).collect();
         tracing::info!(
             "async compute, last {:.1} s: title compute submissions {} on the compute queue, {} on the graphics queue \

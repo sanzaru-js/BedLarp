@@ -20,6 +20,10 @@ static WAITED_US: AtomicU64 = AtomicU64::new(0);
 /// milliseconds, and the frames they were over, from the reports while on.
 static CARD: Mutex<[f64; 3]> = Mutex::new([0.0; 3]);
 static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+/// With `LARP_CARD_PASSES`: the card's milliseconds by the title's PIX
+/// events (times frames) from the reports while on, of all measured
+/// stretches of the run, and their frames.
+static PASSES: Mutex<(Vec<(String, f64)>, f64)> = Mutex::new((Vec::new(), 0.0));
 
 /// What one measured stretch gave.
 #[derive(Clone, Debug, Default)]
@@ -97,6 +101,35 @@ pub(crate) fn frame(us: u32) {
     if ON.load(Relaxed) {
         lock(&TIMES).push(us);
     }
+}
+
+/// A report of the card's time by the title's PIX events
+/// (`LARP_CARD_PASSES`): ms a frame by event path, over `frames` frames.
+pub(crate) fn passes(by_event: &[(String, f64)], frames: f64) {
+    if ON.load(Relaxed) {
+        let mut p = lock(&PASSES);
+        p.1 += frames;
+        for (name, ms) in by_event {
+            match p.0.iter_mut().find(|(n, _)| n == name) {
+                Some(sum) => sum.1 += ms * frames,
+                None => p.0.push((name.clone(), ms * frames)),
+            }
+        }
+    }
+}
+
+/// The heaviest `count` events of all measured stretches so far, as
+/// "path ms" a frame with what is nested in them, and the frames they are
+/// over; `None` without `LARP_CARD_PASSES` or a report while measuring.
+pub fn passes_summary(count: usize) -> Option<(String, f64)> {
+    let p = lock(&PASSES);
+    if p.1 <= 0.0 {
+        return None;
+    }
+    let mut all: Vec<(&str, f64)> = p.0.iter().map(|(n, ms)| (n.as_str(), ms / p.1)).collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let text: Vec<String> = all.iter().take(count).map(|(n, ms)| format!("{n} {ms:.2}")).collect();
+    Some((text.join("; "), p.1))
 }
 
 /// Submissions waited `us` for the GPU.

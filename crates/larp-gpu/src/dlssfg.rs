@@ -995,7 +995,7 @@ impl Presenting {
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    fn run(&mut self, host: &Host, name: &'static str, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -1031,9 +1031,21 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
+                // With LARP_CARD_TIMES: the list's time on the card, which
+                // is otherwise in the time between the queue's lists.
+                let mut timed = crate::cardzones::foreign(&own.list, name);
                 record(&own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                if let Some(timed) = &mut timed {
+                    crate::cardzones::foreign_close(&own.list, timed);
+                }
+                let closed = own.list.Close();
+                let ran = closed.and_then(|()| host.run_own(&own.list, &self.fence, self.sent + 1));
+                match (timed, &ran) {
+                    (Some(timed), Ok(())) => crate::cardzones::foreign_sent(timed, &self.fence, self.sent + 1),
+                    (Some(timed), Err(_)) => crate::cardzones::foreign_dropped(timed),
+                    (None, _) => {}
+                }
+                ran
             })()
         };
         match ran {
@@ -1075,7 +1087,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, |list| {
+        let ran = self.run(host, "layer: frame generation, a picture into the swap chain's buffer", |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1143,7 +1155,9 @@ impl Presenting {
         let flags = if sync > 0 { windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0) } else { crate::host::present_flags() };
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let started = Instant::now();
+        crate::cardzones::event(crate::queues::GRAPHICS, || format!("frame generation: Present({sync}) begins"));
         crate::host::presented(unsafe { self.swap_chain.Present(sync, flags) });
+        crate::cardzones::event(crate::queues::GRAPHICS, || "frame generation: Present returned".to_owned());
         self.blocked += started.elapsed();
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
@@ -1705,7 +1719,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, |list| {
+    let ran = p.run(host, "layer: frame generation, the generation", |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
