@@ -982,8 +982,145 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+/// barriers `textures` (not both empty), a group of each kind there is. On
+/// a compute list (`crate::queues`) as a compute list takes them
+/// ([`for_compute`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::queues::on_compute(list7) {
+        let (globals, textures) = for_compute(globals, textures);
+        if !(globals.is_empty() && textures.is_empty()) {
+            record_now(list7, &globals, &textures);
+        }
+        return;
+    }
+    record_now(list7, globals, textures);
+}
+
+/// The sync bits a compute list takes (D3D12's compute queue): ALL,
+/// COMPUTE_SHADING, RAYTRACING, COPY, EXECUTE_INDIRECT (and PREDICATION),
+/// ALL_SHADING, NON_PIXEL_SHADING, the acceleration structures' builds,
+/// copies and post-build information, CLEAR_UNORDERED_ACCESS_VIEW, SPLIT.
+const SYNC_COMPUTE_QUEUE: u32 =
+    0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000 | 0x8000_0000;
+/// The access bits a compute list takes: CONSTANT_BUFFER, UNORDERED_ACCESS,
+/// SHADER_RESOURCE, INDIRECT_ARGUMENT (and PREDICATION), COPY_DEST,
+/// COPY_SOURCE, the acceleration structures' reads and writes.
+const ACCESS_COMPUTE_QUEUE: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x8000;
+
+/// Whether a compute list takes layout `layout` (D3D12's compute queue):
+/// UNDEFINED, COMMON, GENERIC_READ, UNORDERED_ACCESS, SHADER_RESOURCE, the
+/// copies', and the compute queue's own.
+pub(crate) fn compute_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNDEFINED | 0 | 1 | 3 | 6 | 7 | 8 | 24..=29)
+}
+
+/// A sync as a compute list takes it: the bits of the graphics stages go
+/// (none of them run on the compute queue); one left with none of its bits
+/// (it named graphics stages alone) waits for everything (ALL). NONE stays.
+fn compute_sync(sync: u32) -> u32 {
+    if sync == SYNC_NONE || sync & !SYNC_COMPUTE_QUEUE == 0 {
+        return sync;
+    }
+    match sync & SYNC_COMPUTE_QUEUE {
+        SYNC_NONE => SYNC_ALL,
+        kept if kept & SYNC_ALL != 0 => SYNC_ALL,
+        kept => kept,
+    }
+}
+
+/// An access pair as a compute list takes it: the graphics stages' bits go;
+/// a side left with none (it named graphics accesses alone) makes the pair
+/// any access before and after (COMMON, which D3D12 takes with COMMON
+/// after alone). NO_ACCESS and COMMON stay.
+fn compute_access(access: [u32; 2]) -> [u32; 2] {
+    let keep = |a: u32| if a == ACCESS_NO_ACCESS || a == ACCESS_COMMON { Some(a) } else { Some(a & ACCESS_COMPUTE_QUEUE).filter(|&k| k != 0) };
+    match (keep(access[0]), keep(access[1])) {
+        (Some(before), Some(after)) => [before, after],
+        // (A side with NO_ACCESS keeps it: its sync is NONE, which takes no
+        // other access.)
+        (Some(ACCESS_NO_ACCESS), None) => [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        (None, Some(ACCESS_NO_ACCESS)) => [ACCESS_COMMON, ACCESS_NO_ACCESS],
+        _ => [ACCESS_COMMON, ACCESS_COMMON],
+    }
+}
+
+/// The barriers `globals` and `textures` as a compute list takes them:
+/// syncs and accesses of the graphics stages taken out ([`compute_sync`],
+/// [`compute_access`]); a texture barrier from or to a layout a compute
+/// list does not take ([`compute_layout`]) is left out
+/// (`crate::queues::refused`: a title barrier that needs one sends its
+/// recording to a direct list first, `crate::list::direct_for`).
+fn for_compute(globals: &[Global], textures: &[Texture]) -> (Vec<Global>, Vec<Texture>) {
+    let globals = globals
+        .iter()
+        .map(|g| Global { sync: g.sync.map(compute_sync), access: compute_access(g.access) })
+        .collect();
+    let textures = textures
+        .iter()
+        .filter(|t| {
+            let fits = t.layout.iter().all(|&l| compute_layout(l));
+            if !fits {
+                crate::queues::refused("a texture barrier to or from a layout of the graphics stages");
+            }
+            fits
+        })
+        .map(|t| {
+            let mut t = *t;
+            t.sync = t.sync.map(compute_sync);
+            t.access = compute_access(t.access);
+            t
+        })
+        .collect();
+    (globals, textures)
+}
+
+/// Whether a texture entry of the title's on title texture `resource`
+/// with layouts `layout` (the title's) needs a direct list: a side's host
+/// layout ([`side`]) is one a compute list does not take, or the entry
+/// copies a depth texture and its colour twin (`HostList::twin_in`,
+/// `twin_out`), which only a direct list copies.
+pub(crate) fn texture_needs_direct(resource: usize, layout: [u32; 2]) -> bool {
+    let this = resource as crate::object::This;
+    if this.is_null() {
+        return false;
+    }
+    let Some((copy, twin)) = crate::resource::host_side(this) else {
+        return false;
+    };
+    if copy.rest().is_some() {
+        return false;
+    }
+    let depth_unordered = crate::resource::depth_and_unordered(this);
+    let host = layout.map(|l| side(l, ACCESS_COMMON, SYNC_ALL, depth_unordered).0);
+    if !host.iter().all(|&l| compute_layout(l)) {
+        return true;
+    }
+    let [from, to] = layout;
+    twin.is_some()
+        && ((to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED))
+            || (from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)))
+}
+
+/// Whether a title call `(count, groups)` of barrier groups has a texture
+/// entry that needs a direct list ([`texture_needs_direct`]).
+pub(crate) fn groups_need_direct(count: u32, groups: *const u8) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return false;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().any(|group| {
+        if group.kind != GROUP_TEXTURE || group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            return false;
+        }
+        // SAFETY: the group holds `count` texture barriers.
+        let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+        records.iter().any(|r| texture_needs_direct(r.resource, r.layout))
+    })
+}
+
+/// [`record`] as it is given.
+fn record_now(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {

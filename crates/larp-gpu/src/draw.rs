@@ -1984,6 +1984,9 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
+        if !compute && crate::queues::refuse_host(list, "a graphics root argument") {
+            return;
+        }
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {
@@ -2018,6 +2021,9 @@ impl Sent {
         had.words.clear();
         had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
+        if !compute && crate::queues::refuse_host(list, "graphics root constants") {
+            return;
+        }
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
         unsafe {
@@ -2232,6 +2238,11 @@ impl State {
             }
             t => t,
         };
+        // (Kept for a draw: a compute list, `crate::queues`, has no
+        // topology to set.)
+        if list.compute() {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2481,6 +2492,11 @@ impl State {
         let Some(host) = crate::host::host() else {
             return;
         };
+        // A compute list (`crate::queues`) has no targets: kept for a draw
+        // (which a compute list refuses).
+        if list.compute() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
@@ -2619,6 +2635,11 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        // A compute list (`crate::queues`) holds none of the fixed-function
+        // state below.
+        if list.compute() {
+            return;
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3024,6 +3045,8 @@ impl State {
             unsafe {
                 if compute {
                     l.SetComputeRootSignature(&p.root);
+                } else if crate::queues::refuse_host(list, "a graphics root signature") {
+                    return false;
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
                 }
@@ -4782,7 +4805,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        if self.masked_out() {
+        if crate::queues::refuse_host(list, "a mesh dispatch") || self.masked_out() {
             return;
         }
         // More than 65,535 groups in a dimension is undefined on the host
@@ -6146,7 +6169,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if crate::queues::refuse_host(list, "a draw") || self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -6327,7 +6350,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.masked_out() {
+        if crate::queues::refuse_host(list, "an indexed draw") || self.masked_out() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -6404,6 +6427,11 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // Indirect draws are graphics-only: refused on a compute list
+        // (`crate::queues`; done, as nothing else would draw them).
+        if kind != DISPATCH && crate::queues::refuse_host(list, "an indirect draw") {
+            return true;
+        }
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;
@@ -7235,16 +7263,26 @@ impl CastUse {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    // (None on a compute list, `crate::queues`: kept for a draw.)
+    if list.compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if list.compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if list.compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
@@ -7252,6 +7290,9 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
+    if list.compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
@@ -7261,7 +7302,8 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
+    if !list.compute()
+        && crate::host::host().is_some_and(|h| h.depth_bounds())
         && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
     {
         // SAFETY: an open list on a device that supports depth bounds.

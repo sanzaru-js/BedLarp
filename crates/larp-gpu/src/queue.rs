@@ -260,7 +260,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        crate::queues::execute_title(host, taken, order, queue(this).kind, [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -411,7 +411,7 @@ fn drain_held(all: bool) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            crate::queues::execute_title(host, lists, order, kind, after);
                         } else {
                             let _ = after;
                             let ran = {

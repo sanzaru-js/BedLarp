@@ -410,7 +410,9 @@ fn chunk() -> Option<Chunk> {
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_BEGINS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    // (Never on a compute list, `crate::list::direct_for`: one that is
+    // there is not begun, and its end answers the old count.)
+    if kind != OCCLUSION || list.compute() {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };

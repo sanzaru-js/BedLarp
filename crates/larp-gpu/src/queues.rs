@@ -64,7 +64,13 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_STATES, ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +78,375 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
+/// The type of host queue [`COMPUTE`]. By default a second direct queue,
+/// which takes the host lists as they are made (all direct) and every
+/// resource state the layer moves textures to; AMD runs it on the same 3D
+/// engine as the graphics queue. With [`async_compute`] a compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), which the card runs beside the 3D
+/// engine: the title's compute lists are then recorded into host lists of
+/// that type ([`compute_lists_now`]), with their preludes, lists behind and
+/// the compare of card copies of that type too, and nothing graphics-only
+/// recorded into them (each place checks [`on_compute`]; what cannot be
+/// left out is [`refused`], which sends the title's compute lists back to
+/// direct lists on the graphics queue from there on). The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// `LARP_ASYNC_COMPUTE=1`: host queue [`COMPUTE`] is a compute queue
+/// ([`compute_type`]). Only with flights sent ahead (`crate::host::late`:
+/// without them every submission runs on the graphics queue) and two host
+/// queues (not [`one`]).
+pub(crate) fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LARP_ASYNC_COMPUTE").is_some_and(|v| v == "1");
+        let on = asked && !one() && crate::host::late();
+        if on {
+            tracing::info!(
+                "async compute: on (LARP_ASYNC_COMPUTE=1): the title's compute queues' submissions run on a D3D12 \
+                 compute queue beside the graphics queue"
+            );
+        } else if asked {
+            tracing::info!(
+                "async compute: asked (LARP_ASYNC_COMPUTE=1) but off: it needs two host queues (no LARP_ONE_QUEUE) \
+                 and flights sent ahead (no LARP_GPU_TIMING)"
+            );
+        }
+        on
+    })
+}
+
+/// Async compute was turned off for the lists made from here on: a list on
+/// the compute queue needed a graphics-only command ([`refused`]).
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Whether a title compute list's host list made now is of the compute
+/// queue's type ([`async_compute`], not turned off by [`refused`]).
+pub(crate) fn compute_lists_now() -> bool {
+    async_compute() && !OFF.load(Relaxed)
+}
+
+/// Whether host list `list` is a compute list (one for the real compute
+/// queue, [`async_compute`]): nothing graphics-only may be recorded into
+/// it. Always false without async compute (no call into D3D12 then).
+pub(crate) fn on_compute(list: &ID3D12CommandList) -> bool {
+    // SAFETY: a plain query of a live list.
+    async_compute() && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+/// What [`refused`] left out, by kind (said once each).
+static REFUSED_KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// A command the layer would record into a compute list (`what`) is
+/// graphics-only (or not known to be valid on a compute queue): the caller
+/// leaves it out, which keeps the list valid. As the list may then not do
+/// all it should, async compute is off for the title's lists made from
+/// here on: they are direct lists again and their submissions run on the
+/// graphics queue ([`execute_title`]). Said once per kind; counted.
+pub(crate) fn refused(what: &'static str) {
+    COUNTS[REFUSED].fetch_add(1, Relaxed);
+    let first = {
+        let mut kinds = REFUSED_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !kinds.contains(&what);
+        if first {
+            kinds.push(what);
+        }
+        first
+    };
+    if first {
+        tracing::warn!(
+            what,
+            "async compute: a list on the compute queue needed a graphics-only command, left out (said once per kind)"
+        );
+    }
+    if !OFF.swap(true, Relaxed) {
+        tracing::warn!(
+            what,
+            "async compute: turned off from here on; the title's compute lists are direct lists on the graphics \
+             queue again (the lists already recorded run where they were made for)"
+        );
+    }
+}
+
+/// [`on_compute`], and if so the command `what` is [`refused`]: `true`
+/// tells the caller to leave the command out.
+pub(crate) fn refuse_on(list: &ID3D12CommandList, what: &'static str) -> bool {
+    let compute = on_compute(list);
+    if compute {
+        refused(what);
+    }
+    compute
+}
+
+/// [`refuse_on`] for a host list of the title's lists, by its type.
+pub(crate) fn refuse_host(list: &crate::host::HostList, what: &'static str) -> bool {
+    let compute = list.compute();
+    if compute {
+        refused(what);
+    }
+    compute
+}
+
+/// Whether `resource` may be copied on a compute list: not a depth-stencil
+/// texture nor a multisampled one (D3D12 copies those on direct lists).
+pub(crate) fn copies_on_compute(resource: &ID3D12Resource) -> bool {
+    // SAFETY: a plain query of a live resource.
+    let desc = unsafe { resource.GetDesc() };
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 == 0 && desc.SampleDesc.Count <= 1)
+}
+
+/// A copy between `resources` (texture or buffer) about to be recorded
+/// into `list`: `true` if it must be left out, as `list` is a compute list
+/// and one of them is not copied there ([`copies_on_compute`], [`refused`]).
+pub(crate) fn refuse_copy(list: &ID3D12CommandList, resources: &[Option<&ID3D12Resource>]) -> bool {
+    if !on_compute(list) {
+        return false;
+    }
+    if resources.iter().flatten().all(|r| copies_on_compute(r)) {
+        return false;
+    }
+    refused("a copy of a depth-stencil or multisampled texture");
+    true
+}
+
+/// The legacy resource states a compute list may name (D3D12's compute
+/// queue): constant buffers, unordered access, non-pixel shader reads,
+/// indirect arguments (and predication), copies, acceleration structures.
+const COMPUTE_STATES: i32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+/// Pixel shader reads, on a compute list the non-pixel shader reads.
+const PIXEL_READ: i32 = 0x80;
+/// Index buffer reads: a buffer's, dropped on a compute list.
+const INDEX_READ: i32 = 0x2;
+
+/// A legacy state `state` as a compute list may name it: graphics-only
+/// reads go (pixel shader reads become non-pixel ones, index reads go);
+/// `None` for a state no compute list holds (targets, depth, resolves,
+/// stream output, shading rate, video).
+fn compute_state(state: i32) -> Option<i32> {
+    let mut s = state;
+    if s & PIXEL_READ != 0 {
+        s = (s & !PIXEL_READ) | 0x40;
+    }
+    s &= !INDEX_READ;
+    (s & !COMPUTE_STATES == 0).then_some(s)
+}
+
+/// Whether a compute list names a transition between legacy states
+/// `before` and `after` ([`compute_state`]).
+pub(crate) fn compute_states(before: i32, after: i32) -> bool {
+    compute_state(before).is_some() && compute_state(after).is_some()
+}
+
+/// What made title lists go on in direct lists (`crate::list::direct_for`),
+/// by kind (said once each).
+static SWITCHED_KINDS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// A title list recording into a compute list went on in a direct list
+/// before a command of kind `what` (`crate::list::direct_for`): counted,
+/// said once per kind.
+pub(crate) fn switched(what: &'static str) {
+    COUNTS[SWITCHED].fetch_add(1, Relaxed);
+    let mut kinds = SWITCHED_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !kinds.contains(&what) {
+        kinds.push(what);
+        tracing::info!(
+            what,
+            "async compute: a title compute list goes on in a direct list on the graphics queue from this command \
+             (said once per kind)"
+        );
+    }
+}
+
+/// Records the legacy barriers `barriers` into `list`: as they are on a
+/// direct list. On a compute list ([`on_compute`]) each transition's states
+/// are those a compute list names ([`compute_state`]; one left with the
+/// same state on both sides goes), and a transition between states no
+/// compute list holds is left out ([`refused`]). (Buffers decay to the
+/// common state at the end of every submission and are promoted from it,
+/// so a buffer's states only need to agree inside the list, which the one
+/// mapping gives; a texture's are the same layout either way.)
+pub(crate) fn resource_barrier(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    if barriers.is_empty() {
+        return;
+    }
+    if !on_compute(list) {
+        // SAFETY: the caller's barriers on live resources, an open list.
+        unsafe { list.ResourceBarrier(barriers) };
+        return;
+    }
+    let mut kept: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(barriers.len());
+    for b in barriers {
+        // (Bitwise copies: the structures borrow the caller's resources
+        // through `ManuallyDrop`, so copies neither add nor drop references.)
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            // SAFETY: a plain bitwise copy of a borrowing structure.
+            kept.push(unsafe { std::ptr::read(b) });
+            continue;
+        }
+        // SAFETY: a transition barrier's union member.
+        let t = unsafe { &b.Anonymous.Transition };
+        let (before, after) = (t.StateBefore.0, t.StateAfter.0);
+        match (compute_state(before), compute_state(after)) {
+            (Some(b2), Some(a2)) if b2 == a2 => {}
+            (Some(b2), Some(a2)) => {
+                // SAFETY: as above.
+                let mut copy = unsafe { std::ptr::read(b) };
+                // SAFETY: a transition barrier's union member, of the copy.
+                unsafe {
+                    let t = &mut *copy.Anonymous.Transition;
+                    t.StateBefore = D3D12_RESOURCE_STATES(b2);
+                    t.StateAfter = D3D12_RESOURCE_STATES(a2);
+                }
+                kept.push(copy);
+            }
+            _ => refused("a legacy transition to or from a graphics-only state"),
+        }
+    }
+    if !kept.is_empty() {
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&kept) };
+    }
+}
+
+/// The title's compute queues' submissions, counted ([`execute_title`]):
+/// sent to the compute queue (async), to the graphics queue as their lists
+/// are direct (fallback), split between the two; graphics-only commands
+/// refused ([`refused`]).
+const ASYNC: usize = 0;
+const FALLBACK: usize = 1;
+const SPLIT: usize = 2;
+const REFUSED: usize = 3;
+const SWITCHED: usize = 4;
+static COUNTS_ASYNC: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+use COUNTS_ASYNC as COUNTS;
+/// The graphics queue's fence value behind the last fallback submission of
+/// the title's compute queues: their later submissions on the compute queue
+/// go behind it, as the title's compute queues run in order.
+static FALLEN: AtomicU64 = AtomicU64::new(0);
+/// When the last window line was said (ms since the first submission).
+static LINE_AT: AtomicU64 = AtomicU64::new(0);
+/// Totals for the window line.
+static TOTALS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The count line of async compute, at most every 5 s, and the first time
+/// each kind of submission is seen.
+fn count_submission(what: usize) {
+    if COUNTS[what].fetch_add(1, Relaxed) == 0 && TOTALS[what].load(Relaxed) == 0 {
+        match what {
+            ASYNC => tracing::info!("async compute: the first title compute submission runs on the compute queue"),
+            FALLBACK => tracing::info!("async compute: a title compute submission runs on the graphics queue (its lists are direct)"),
+            _ => tracing::info!("async compute: a title compute submission is split between the two queues (direct and compute lists in it)"),
+        }
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let at = LINE_AT.load(Relaxed);
+    if now >= at + 5000 && LINE_AT.compare_exchange(at, now, Relaxed, Relaxed).is_ok() {
+        let window = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+        let totals: Vec<u64> = TOTALS.iter().zip(window).map(|(t, w)| t.fetch_add(w, Relaxed) + w).collect();
+        tracing::info!(
+            "async compute, last {:.1} s: title compute submissions {} on the compute queue, {} on the graphics queue \
+             (direct lists), {} split between the two; title compute lists gone on in direct lists {}; graphics-only \
+             commands left out {} (totals: {}, {}, {}, {}, {}){}",
+            (now - at) as f64 / 1000.0,
+            window[ASYNC],
+            window[FALLBACK],
+            window[SPLIT],
+            window[SWITCHED],
+            window[REFUSED],
+            totals[ASYNC],
+            totals[FALLBACK],
+            totals[SPLIT],
+            totals[SWITCHED],
+            totals[REFUSED],
+            if OFF.load(Relaxed) { "; async compute turned off for new lists" } else { "" },
+        );
+    }
+}
+
+/// A submission of a title queue of kind `kind` (`D3D12_COMMAND_LIST_TYPE`):
+/// [`crate::host::Host::execute_late`] on its host queue ([`for_kind`]).
+/// With [`async_compute`], a compute queue's submission goes to the compute
+/// queue if all its host lists are compute lists, to the graphics queue if
+/// all are direct (made so after [`refused`]), and is split into runs of
+/// one type each, in order, otherwise. A run on the other queue than the
+/// run (or fallback submission) before it goes behind it there: the title's
+/// compute queues run their submissions in order.
+pub(crate) fn execute_title(
+    host: &crate::host::Host,
+    lists: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    kind: u32,
+    after: [u64; 2],
+) {
+    let queue = for_kind(kind);
+    if queue != COMPUTE || !async_compute() {
+        host.execute_late(lists, order, queue, after);
+        return;
+    }
+    let types: Vec<bool> = order.iter().map(|&i| lists[i].host().compute()).collect();
+    let fallen = FALLEN.load(Relaxed);
+    if types.iter().all(|&c| c) {
+        count_submission(ASYNC);
+        let mut after = after;
+        after[GRAPHICS] = after[GRAPHICS].max(fallen);
+        host.execute_late(lists, order, COMPUTE, after);
+        return;
+    }
+    count_submission(if types.iter().all(|&c| !c) { FALLBACK } else { SPLIT });
+    // Runs of one type, in order; the lists not run go with the first.
+    let mut lists: Vec<Option<crate::list::Detached>> = lists.into_iter().map(Some).collect();
+    let mut runs: Vec<(bool, Vec<usize>)> = Vec::new();
+    for (&i, &c) in order.iter().zip(&types) {
+        match runs.last_mut() {
+            Some((t, run)) if *t == c => run.push(i),
+            _ => runs.push((c, vec![i])),
+        }
+    }
+    let mut after = after;
+    // Behind the compute queue's work so far (the title's compute queues'
+    // earlier submissions), or the fallback before.
+    after[COMPUTE] = after[COMPUTE].max(host.signalled_now(COMPUTE));
+    after[GRAPHICS] = after[GRAPHICS].max(fallen);
+    let last = runs.len() - 1;
+    // Where each list went: its run and its place there.
+    let mut went: Vec<Option<(usize, usize)>> = vec![None; lists.len()];
+    for (n, (compute, run)) in runs.into_iter().enumerate() {
+        let mut taken: Vec<crate::list::Detached> = Vec::with_capacity(run.len());
+        let mut places: Vec<usize> = Vec::with_capacity(run.len());
+        for i in run {
+            match went[i] {
+                // Named again in the same run: run again, as `order` says.
+                Some((m, place)) if m == n => places.push(place),
+                // Named again after a run on the other queue: that run
+                // holds it (a host list is in one flight at a time).
+                Some(_) => {}
+                None => {
+                    if let Some(d) = lists[i].take() {
+                        went[i] = Some((n, taken.len()));
+                        places.push(taken.len());
+                        taken.push(d);
+                    }
+                }
+            }
+        }
+        if n == last {
+            // The lists not run (not in `order`) are given back with the
+            // last run's.
+            taken.extend(lists.iter_mut().filter_map(Option::take));
+        }
+        let to = if compute { COMPUTE } else { GRAPHICS };
+        host.execute_late(taken, places, to, after);
+        // The next run goes behind this one.
+        after[to] = after[to].max(host.signalled_now(to));
+        if to == GRAPHICS {
+            FALLEN.fetch_max(after[GRAPHICS], Relaxed);
+        }
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

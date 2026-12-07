@@ -1321,6 +1321,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    // The upscaler (and frame generation's copies of its inputs) runs on
+    // the graphics queue: a title list on a compute list goes on in a
+    // direct one from here (`crate::list::direct_for`).
+    crate::list::direct_for(title_list, "the upscaler");
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
