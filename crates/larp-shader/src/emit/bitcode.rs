@@ -90,6 +90,9 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// A native 16-bit float (`half` with the module's low-precision
+    /// types native, SM 6.2): only with `emit::f16_host`.
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -166,6 +169,8 @@ pub(crate) enum Cast {
     ZExt = 1,
     SExt = 2,
     FpToUi = 3,
+    /// Float to half ([`TypeDef::Half`]).
+    FpTrunc = 7,
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
@@ -296,6 +301,9 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Whether the module's 16-bit types are native ones (set by the
+    /// shader that declares them, `shader::Shader::finish`).
+    pub native16: bool,
 }
 
 impl Module {
@@ -349,6 +357,12 @@ impl Module {
             return t;
         }
         self.ty(TypeDef::Float)
+    }
+    /// The native 16-bit float type. A module that uses it is written with
+    /// the data layout of native low-precision types ([`Self::native16`]),
+    /// and its shader must declare them (`shader::flags::NATIVE_LOW_PRECISION`).
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -1190,6 +1204,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
@@ -1217,11 +1232,13 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        // (DXC's layout for native 16-bit types where the module has them)
+        let layout: &[u8] = if self.native16 {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], layout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id

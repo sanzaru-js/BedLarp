@@ -3968,8 +3968,7 @@ impl<'a> Lower<'a> {
             l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
-        let f = self.s.m.bin(c, Bin::Add, fa, fb);
-        self.f16_narrow(f)
+        self.f16_op(Bin::Add, fa, fb)
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -5354,6 +5353,15 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        // `LARP_F16_HOST`: the host's conversion where it is the console's.
+        let host = super::f16_host();
+        if rtz && host & super::f16::TOWARD_ZERO != 0 {
+            let i32t = self.s.t.i32;
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        }
+        if !rtz && host & super::f16::NEAREST != 0 {
+            return self.f16_nearest(f, host & super::f16::TOWARD_ZERO != 0);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -5422,6 +5430,114 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] to nearest even with one float addition doing the
+    /// rounding (`LARP_F16_HOST` bit 1, [`super::f16::NEAREST`]): `|f| + C`
+    /// with `C` 2^13 times the power of two of `|f|` has its last place at
+    /// the half's last place, so the sum's mantissa is the half's, rounded
+    /// to nearest even by the addition. Below the least normal half `C` is
+    /// that of the least normal half (0.5), whose steps are the denormal
+    /// halves' (2^-24), and an f32 denormal adds nothing; from 2^16 on it
+    /// is 2^16's, and the result stops at infinity. The same bits as the
+    /// spelled-out form for every float (`f16_nearest_model`, over all
+    /// 2^32), where the host's addition rounds to nearest even as IEEE 754
+    /// and D3D say. `host`: the sign and a NaN's bits from the host's
+    /// conversion ([`super::f16::TOWARD_ZERO`], as checked on the card);
+    /// else from the float's own bits.
+    fn f16_nearest(&mut self, f: V, host: bool) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let m = k(self, 0x7F80_0000);
+        let e = self.s.m.bin(c, Bin::And, a, m);
+        let (least, most) = (k(self, 113 << 23), k(self, 143 << 23));
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[e, most]);
+        let up = k(self, 13 << 23);
+        let cb = self.s.m.bin(c, Bin::Add, e, up);
+        let (fa, fc) = (self.as_float(a), self.as_float(cb));
+        let g = self.s.m.bin(c, Bin::Add, fa, fc);
+        let g = self.as_int(g);
+        // The mantissa in the half's last places: 1024..=2048 (a denormal half: 0..=1024).
+        let mant = self.s.m.bin(c, Bin::Sub, g, cb);
+        let exp = self.s.m.bin(c, Bin::Sub, e, least);
+        let k13 = k(self, 13);
+        let exp = self.s.m.bin(c, Bin::LShr, exp, k13);
+        let mag = self.s.m.bin(c, Bin::Add, mant, exp);
+        let inf = k(self, 0x7C00);
+        let mag = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mag, inf]);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let sign_bit = k(self, 0x8000);
+        if host {
+            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+            let sign = self.s.m.bin(c, Bin::And, h, sign_bit);
+            let r = self.s.m.bin(c, Bin::Or, mag, sign);
+            return self.s.m.select(c, is_nan, h, r);
+        }
+        // (a NaN keeps the top of its payload, quieted, as in `f16_bits`)
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let mag = self.s.m.select(c, is_nan, nan, mag);
+        let k16 = k(self, 16);
+        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sign = self.s.m.bin(c, Bin::And, sign, sign_bit);
+        self.s.m.bin(c, Bin::Or, mag, sign)
+    }
+
+    /// [`Self::f16_narrow`] of a float that is a half as it is (a maximum,
+    /// minimum or median of halves): no rounding to do, so with
+    /// `LARP_F16_HOST` bit 2 the host's conversion whatever MODE says.
+    fn f16_same(&mut self, f: V) -> V {
+        if super::f16_host() & super::f16::TOWARD_ZERO != 0 {
+            self.f16_bits(f, true)
+        } else {
+            self.f16_narrow(f)
+        }
+    }
+
+    /// The sum or product (`op`) of two halves given as floats, as a half in
+    /// the low bits: computed in the host's native 16-bit floats where
+    /// `LARP_F16_HOST` bit 4 ([`super::f16::ARITH`]) is on and the result
+    /// rounds to nearest even here ([`Self::f16_narrow`]); else in f32 and
+    /// narrowed. (`fptrunc` of a float that is a half is exact however the
+    /// host rounds it.) After ReVIctory's native FP16 forms
+    /// (`VICTORY_NATIVE_FP16`, victory-shader, GPL-3.0).
+    fn f16_op(&mut self, op: Bin, a: V, b: V) -> V {
+        let c = self.cur;
+        if super::f16_host() & super::f16::ARITH == 0 || self.mode16 == Some(3) {
+            let f = self.s.m.bin(c, op, a, b);
+            return self.f16_narrow(f);
+        }
+        self.s.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let (a, b) = (self.s.m.cast(c, Cast::FpTrunc, a, half), self.s.m.cast(c, Cast::FpTrunc, b, half));
+        let r = self.s.m.bin(c, op, a, b);
+        let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+    }
+
+    /// `a * b + c` of three halves given as floats, fused, as a half in the
+    /// low bits, by the host's FMad of native halves (`LARP_F16_HOST` bit
+    /// 8, [`super::f16::FMA`]); `None` where that is off or the result does
+    /// not round to nearest even here.
+    fn f16_fma(&mut self, a: V, b: V, acc: V) -> Option<V> {
+        if super::f16_host() & super::f16::FMA == 0 || self.mode16 == Some(3) {
+            return None;
+        }
+        let c = self.cur;
+        self.s.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let xs = [a, b, acc].map(|x| self.s.m.cast(c, Cast::FpTrunc, x, half));
+        let r = self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &xs);
+        let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+        Some(self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32))
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -12063,6 +12179,23 @@ impl<'a> Lower<'a> {
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+            if v.omod == 0 && !v.clamp {
+                let h = match name {
+                    "v_add_f16" => self.f16_op(Bin::Add, a, b),
+                    "v_sub_f16" => self.f16_op(Bin::Sub, a, b),
+                    "v_subrev_f16" => self.f16_op(Bin::Sub, b, a),
+                    "v_mul_f16" => self.f16_op(Bin::Mul, a, b),
+                    "v_max_f16" => {
+                        let f = self.max_min(true, a, b);
+                        self.f16_same(f)
+                    }
+                    _ => {
+                        let f = self.max_min(false, a, b);
+                        self.f16_same(f)
+                    }
+                };
+                return self.write_half(inst, h, guard);
+            }
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
                 "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
@@ -12094,6 +12227,13 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_fsrc(inst, 2)?
             };
+            if matches!(name, "v_fma_f16" | "v_fmac_f16")
+                && v.omod == 0
+                && !v.clamp
+                && let Some(h) = self.f16_fma(a, b, acc)
+            {
+                return self.write_half(inst, h, guard);
+            }
             let r = match name {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
                 // product is exact; the sum rounds twice).
@@ -12372,7 +12512,18 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if float {
+            let r = if float && !v.clamp && matches!(op, "add_f16" | "mul_f16") {
+                self.f16_op(if op == "add_f16" { Bin::Add } else { Bin::Mul }, xs[0], xs[1])
+            } else if float && !v.clamp && matches!(op, "min_f16" | "max_f16") {
+                let f = self.max_min(op == "max_f16", xs[0], xs[1]);
+                self.f16_same(f)
+            } else if float
+                && !v.clamp
+                && op == "fma_f16"
+                && let Some(h) = self.f16_fma(xs[0], xs[1], xs[2])
+            {
+                h
+            } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),

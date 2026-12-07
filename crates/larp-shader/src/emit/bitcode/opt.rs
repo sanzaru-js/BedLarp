@@ -78,6 +78,17 @@ pub const FIRST: u32 = 32;
 /// them (2125 selects on one guard in c1eee35dbc50a9ef). Not one of
 /// [`ALL`]: on only where `LARP_SHADER_OPT` names it (`255`: every pass).
 pub const SELECTS: u32 = 128;
+/// Values computed where they are first sure to be computed: an
+/// instruction without an effect (arithmetic, a handle, a read of a buffer
+/// the program cannot change, [`FIXED`]) moves up to the highest block
+/// above its own that every path through goes on to its own from (one its
+/// block comes after in every run: no path gets an instruction it did not
+/// have) and that has its operands. A value two branches of a test and the
+/// code after them each computed is then computed once, above the test,
+/// and what a loop computes the same each time round is computed before
+/// it. Not one of [`ALL`]: on only where `LARP_SHADER_OPT` names it (`511`:
+/// every pass with it and [`SELECTS`]).
+pub const HOIST: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -99,6 +110,9 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A native 16-bit value (`half`, `i16`), as a result or an operand.
+    /// As ReVIctory's `Usage::low_precision` (victory-dxil, GPL-3.0).
+    pub low_precision: bool,
 }
 
 const EMPTY_SLOT: u32 = u32::MAX;
@@ -483,7 +497,8 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let hoisted = passes & HOIST != 0 && self.hoist(passes);
+                let mut changed = self.merge(passes) | hoisted;
                 if passes & SELECTS != 0 {
                     changed |= self.narrow_guarded_selects();
                 }
@@ -647,6 +662,31 @@ impl Module {
     /// Per function: what a call of it does.
     pub(super) fn effects(&self) -> Vec<Effect> {
         self.funcs.iter().map(effect).collect()
+    }
+
+    /// How many instructions the module writes, by kind ([`super::super::CENSUS`]'s
+    /// order), over the blocks reached from the entry.
+    pub(crate) fn census(&self) -> [u32; 9] {
+        let mut n = [0u32; 9];
+        let reached = self.reached();
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            n[0] += 1;
+            n[8] += blk.phis.len() as u32;
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let kind = match &inst.op {
+                    Op::Select(..) => 1,
+                    Op::Cmp(..) => 2,
+                    Op::Bin(..) if self.int_bits(inst.ty).is_some() => 3,
+                    Op::Bin(..) => 4,
+                    Op::Cast(..) => 5,
+                    Op::Call(..) => 6,
+                    _ => 7,
+                };
+                n[kind] += 1;
+            }
+        }
+        n
     }
 
     /// The blocks reached from the entry.
@@ -1123,6 +1163,188 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// [`HOIST`]. Returns whether an instruction moved.
+    fn hoist(&mut self, passes: u32) -> bool {
+        let n = self.blocks.len();
+        if n < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        // Each block's place in the dominator tree: its parent and depth.
+        let mut idom = vec![usize::MAX; n];
+        let mut depth = vec![0u32; n];
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+                depth[c] = depth[b] + 1;
+            }
+        }
+        // Post-dominators: the dominators of the graph turned round, from
+        // one exit that every returning block leads to. `n` is that exit.
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let reached = |b: usize| b == 0 || idom[b] != usize::MAX;
+        let mut post = Vec::with_capacity(n + 1);
+        let mut seen = vec![false; n + 1];
+        // (the turned graph's edges out of `b`: the blocks that branch to it)
+        let back = |b: usize| -> &[usize] { if b == n { &[] } else { &tree.preds[b] } };
+        let exits: Vec<usize> = (0..n).filter(|&b| reached(b) && matches!(self.blocks[b].term, Some(Term::Ret))).collect();
+        let mut stack: Vec<(usize, usize)> = vec![(n, 0)];
+        seen[n] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            let next = if b == n { exits.get(k) } else { back(b).get(k) };
+            match next {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let mut number = vec![usize::MAX; n + 1];
+        for (k, &b) in post.iter().enumerate() {
+            number[b] = k;
+        }
+        let mut ipdom = vec![usize::MAX; n + 1];
+        ipdom[n] = n;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &post[1..] {
+                let mut new = usize::MAX;
+                let returns = matches!(self.blocks[b].term, Some(Term::Ret));
+                for p in succs(b).iter().copied().chain(returns.then_some(n)) {
+                    if ipdom[p] == usize::MAX {
+                        continue;
+                    }
+                    if new == usize::MAX {
+                        new = p;
+                        continue;
+                    }
+                    let (mut x, mut y) = (p, new);
+                    while x != y {
+                        while number[x] > number[y] {
+                            x = ipdom[x];
+                        }
+                        while number[y] > number[x] {
+                            y = ipdom[y];
+                        }
+                    }
+                    new = x;
+                }
+                if ipdom[b] != new {
+                    ipdom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        // Whether `b` comes after `d` in every run: `b` is above `d` in the
+        // post-dominator tree, by the order a walk of it enters and leaves
+        // its blocks in (`post` has each block after its parent).
+        let mut size = vec![1u32; n + 1];
+        for &b in post[1..].iter().rev() {
+            if ipdom[b] != usize::MAX {
+                size[ipdom[b]] += size[b];
+            }
+        }
+        let mut enter = vec![0u32; n + 1];
+        let mut next = vec![0u32; n + 1];
+        next[n] = 1;
+        for &b in &post[1..] {
+            let p = ipdom[b];
+            if p == usize::MAX {
+                continue;
+            }
+            enter[b] = next[p];
+            next[p] += size[b];
+            next[b] = enter[b] + 1;
+        }
+        let comes_after = |b: usize, d: usize| {
+            ipdom[d] != usize::MAX && b != d && enter[b] < enter[d] && enter[d] < enter[b] + size[b]
+        };
+        // The highest block each block always comes after, up its
+        // dominators one by one.
+        let mut top = vec![usize::MAX; n];
+        for &b in &tree.order {
+            top[b] = if b != 0 && ipdom[b] != usize::MAX && comes_after(b, idom[b]) { top[idom[b]] } else { b };
+        }
+        if tree.order.iter().all(|&b| top[b] == b) {
+            return false;
+        }
+        let effects = self.effects();
+        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let movable: Vec<bool> = self
+            .funcs
+            .iter()
+            .zip(&effects)
+            .map(|(f, e)| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                *e == Effect::Pure
+                    && [
+                        "unary.", "binary.", "tertiary.", "legacyF16ToF32", "legacyF32ToF16", "createHandleFromHeap",
+                        "createHandleFromBinding", "annotateHandle", "cbufferLoadLegacy", "bitcast", "isSpecialFloat",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+            })
+            .collect();
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[i as usize] = b;
+            }
+        }
+        let mut moved = false;
+        for &b in &tree.order {
+            let root = top[b];
+            if root == b {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = Vec::with_capacity(body.len());
+            for i in body {
+                let may = match &self.insts[i as usize].op {
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+                    Op::Call(f, _) => {
+                        movable[*f as usize]
+                            || fixed.as_ref().is_some_and(|(every, ff)| self.fixed_read(i, *every, ff))
+                    }
+                    _ => false,
+                };
+                if !may {
+                    kept.push(i);
+                    continue;
+                }
+                // The lowest block an operand is made in: one of this
+                // block's dominators, or this block.
+                let mut low = root;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(o) = v {
+                        let h = home[o as usize];
+                        if h != usize::MAX && depth[h] > depth[low] {
+                            low = h;
+                        }
+                    }
+                });
+                if low == b {
+                    kept.push(i);
+                    continue;
+                }
+                self.blocks[low].body.push(i);
+                home[i as usize] = low;
+                moved = true;
+            }
+            self.blocks[b].body = kept;
+        }
+        moved
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
@@ -1447,6 +1669,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Int(16) | TypeDef::Half);
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -1497,6 +1720,7 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
+                u.low_precision |= low16(inst.ty);
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else {
                     continue;
@@ -2073,6 +2297,50 @@ mod tests {
     fn op(m: &Module, v: V) -> Op {
         let V::Inst(i) = v else { panic!("{v:?} is no instruction") };
         m.insts[i as usize].op.clone()
+    }
+
+    /// [`HOIST`]: what one side of a test and the code after it both
+    /// compute is computed once, above the test; what only one side
+    /// computes stays there, and so does what reads a join.
+    #[test]
+    fn a_value_both_ways_compute_moves_above_the_test() {
+        let build = || {
+            let Made { mut m, b, x, keep, .. } = made();
+            // (two values that are not the same read)
+            let one = m.i32(1);
+            let y = m.bin(b, Bin::Xor, x, one);
+            let limit = m.i32(7);
+            let c = m.cmp(b, pred::IULT, x, limit);
+            let (side, after) = (m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(c, side, after));
+            let s1 = m.bin(side, Bin::Add, x, y);
+            let only = m.bin(side, Bin::Mul, x, y);
+            m.call(side, keep, vec![s1]);
+            m.call(side, keep, vec![only]);
+            m.terminate(side, Term::Br(after));
+            let i32t = m.int(32);
+            let join = m.phi(after, i32t);
+            m.set_phi(join, vec![(x, b), (only, side)]);
+            let s2 = m.bin(after, Bin::Add, x, y);
+            let of_join = m.bin(after, Bin::Add, join, y);
+            m.call(after, keep, vec![s2]);
+            m.call(after, keep, vec![of_join]);
+            m.terminate(after, Term::Ret);
+            (m, [b, side, after])
+        };
+        let count = |m: &Module, blocks: [usize; 3], op: Bin| {
+            blocks.map(|blk| {
+                m.blocks[blk].body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(o, ..) if o == op)).count()
+            })
+        };
+        // (without the pass: as before)
+        let (mut m, blocks) = build();
+        m.optimise(ALL);
+        assert_eq!(count(&m, blocks, Bin::Add), [0, 1, 2]);
+        let (mut m, blocks) = build();
+        m.optimise(ALL | HOIST);
+        assert_eq!(count(&m, blocks, Bin::Add), [1, 0, 1]);
+        assert_eq!(count(&m, blocks, Bin::Mul), [0, 1, 0]);
     }
 
     #[test]

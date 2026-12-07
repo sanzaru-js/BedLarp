@@ -25,6 +25,8 @@ struct Tally {
     programs: usize,
     translated: usize,
     instructions: usize,
+    /// What the emitted shaders write (`emit::CENSUS`).
+    census: [u64; 9],
     structured: usize,
     vector: usize,
     guarded: usize,
@@ -109,6 +111,9 @@ impl Tally {
         self.programs += other.programs;
         self.translated += other.translated;
         self.instructions += other.instructions;
+        for (a, b) in self.census.iter_mut().zip(other.census) {
+            *a += b;
+        }
         self.structured += other.structured;
         self.vector += other.vector;
         self.guarded += other.guarded;
@@ -298,6 +303,11 @@ pub fn run(
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
+    );
+    println!(
+        "  written    {} instructions ({})",
+        t.census.iter().sum::<u64>(),
+        emit::CENSUS.iter().zip(t.census).map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
     );
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
@@ -583,6 +593,15 @@ fn check(
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+    }
+    if let Some(census) = emit::take_census() {
+        for (a, b) in t.census.iter_mut().zip(census) {
+            *a += u64::from(b);
+        }
+        // `LARP_EMIT_COUNT` with `--list`: each shader's count.
+        if t.list && std::env::var_os("LARP_EMIT_COUNT").is_some() {
+            t.lines.push(format!("{}  writes {} instructions", label(), census.iter().sum::<u32>()));
+        }
     }
     // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list

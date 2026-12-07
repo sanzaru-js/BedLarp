@@ -110,6 +110,132 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// A float's bits as a half, to nearest even, as the console converts it
+/// (`lower.rs` `f16_bits`): an f32 denormal is zero, a NaN keeps the top of
+/// its payload, quieted. Written from the definition, not from the emitted
+/// operations.
+fn f16_reference(x: u32) -> u32 {
+    let (sign, a) = (x >> 16 & 0x8000, x & 0x7FFF_FFFF);
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | a >> 13 & 0x3FF;
+    }
+    let (e, frac) = (a >> 23, u64::from(a & 0x7F_FFFF));
+    if e == 0 {
+        return sign;
+    }
+    if e == 255 || e >= 143 {
+        return sign | 0x7C00;
+    }
+    // |f| = m * 2^(e - 150); in units of the half's last place there:
+    // 2^(e' - 137) for a normal half (e' = e), 2^-24 for a denormal one.
+    let m = frac | 0x80_0000;
+    let drop = if e >= 113 { 13 } else { (126 - e).min(63) };
+    let (q, rest, half) = (m >> drop, m & ((1 << drop) - 1), 1u64 << (drop - 1));
+    let q = q + u64::from(rest > half || rest == half && q & 1 == 1);
+    // (a normal half's `q` holds the hidden bit, which carries into the exponent)
+    let mag = if e >= 113 { (u64::from(e) - 113 << 10) + q } else { q };
+    sign | mag as u32
+}
+
+/// A half's value in units of 2^-24, with its sign; `None` for an infinity
+/// or a NaN.
+fn half_units(h: u32) -> Option<i128> {
+    let (e, m) = (h >> 10 & 31, i128::from(h & 0x3FF));
+    let mag = match e {
+        31 => return None,
+        0 => m,
+        _ => (m | 0x400) << (e - 1),
+    };
+    Some(if h & 0x8000 != 0 { -mag } else { mag })
+}
+
+/// `n * 2^-48` as a half, to nearest even (`sign`: of a zero result).
+fn half_of_units48(n: i128, zero_sign: u32) -> u32 {
+    if n == 0 {
+        return zero_sign;
+    }
+    let (sign, a) = (if n < 0 { 0x8000 } else { 0 }, n.unsigned_abs());
+    // The half's last place: 2^-24 below 2^-14, else 2^(floor(log2) - 10).
+    let top = 127 - a.leading_zeros(); // a >= 2^top, value 2^(top - 48)
+    let drop = if top < 34 { 24 } else { top - 10 };
+    let (q, rest, half) = (a >> drop, a & ((1 << drop) - 1), 1u128 << (drop - 1));
+    let q = q + u128::from(rest > half || rest == half && q & 1 == 1);
+    // In units of 2^(drop - 48): the exponent field is drop - 23 for a normal half.
+    let mag = if drop == 24 { q } else { (u128::from(drop) - 24 << 10) + q };
+    sign | mag.min(0x7C00) as u32
+}
+
+/// The fused `a * b + c` of three finite halves as the console's
+/// `v_fma_f16` gives it (rounded once, to nearest even), and as the
+/// default translation does (the sum rounded to f32, then to a half).
+fn half_fma(a: u32, b: u32, c: u32) -> Option<(u32, u32)> {
+    let (x, y, z) = (half_units(a)?, half_units(b)?, half_units(c)?);
+    let exact = x * y + (z << 24);
+    // A sum of zero: +0 unless the product and the addend are both negative zeros.
+    let negative_product = (a ^ b) & 0x8000 != 0;
+    let zero_sign = if negative_product && c & 0x8000 != 0 { 0x8000 } else { 0 };
+    let once = half_of_units48(exact, zero_sign);
+    // Twice: to 24 bits first.
+    let twice = if exact == 0 {
+        once
+    } else {
+        let mag = exact.unsigned_abs();
+        let top = 127 - mag.leading_zeros();
+        let drop = top.saturating_sub(23);
+        let rounded = if drop == 0 {
+            mag
+        } else {
+            let (q, rest, half) = (mag >> drop, mag & ((1 << drop) - 1), 1u128 << (drop - 1));
+            (q + u128::from(rest > half || rest == half && q & 1 == 1)) << drop
+        };
+        half_of_units48(if exact < 0 { -(rounded as i128) } else { rounded as i128 }, zero_sign)
+    };
+    Some((once, twice))
+}
+
+/// A model of `Lower::f16_nearest` (`LARP_F16_HOST` bit 1) without the
+/// host's conversion: the emitted integer operations and one IEEE addition.
+fn model_f16_nearest(x: u32) -> u32 {
+    let a = x & 0x7FFF_FFFF;
+    let e = (a & 0x7F80_0000).clamp(113 << 23, 143 << 23);
+    let cb = e + (13 << 23);
+    let g = (f32::from_bits(a) + f32::from_bits(cb)).to_bits();
+    let mag = (g.wrapping_sub(cb).wrapping_add((e - (113 << 23)) >> 13)).min(0x7C00);
+    let mag = if a > 0x7F80_0000 { a >> 13 & 0x3FF | 0x7E00 } else { mag };
+    mag | x >> 16 & 0x8000
+}
+
+/// [`model_f16_nearest`] gives [`f16_reference`]'s bits: around every
+/// rounding step of every exponent, and for a float in every 1021 (the
+/// whole 2^32 with `--ignored`, `f16_nearest_is_the_reference_for_every_float`).
+#[test]
+fn f16_nearest_is_the_reference() {
+    let check = |x: u32| {
+        let (got, want) = (model_f16_nearest(x), f16_reference(x));
+        assert_eq!(got, want, "{x:#010x}: {got:#06x}, want {want:#06x}");
+    };
+    for exp in 0..=255u32 {
+        for k in 0..23 {
+            let bit = 1u32 << k;
+            for m in [0, bit, bit - 1, bit + 1, bit | bit >> 1, bit | bit << 1, bit | bit << 1 | 1, !bit, !(bit - 1), 0x7F_FFFF] {
+                for sign in [0, 1 << 31] {
+                    check(sign | exp << 23 | m & 0x7F_FFFF);
+                }
+            }
+        }
+    }
+    (0..=u32::MAX).step_by(1021).for_each(check);
+}
+
+#[test]
+#[ignore = "all 2^32 floats: a minute in a release build"]
+fn f16_nearest_is_the_reference_for_every_float() {
+    for x in 0..=u32::MAX {
+        let (got, want) = (model_f16_nearest(x), f16_reference(x));
+        assert_eq!(got, want, "{x:#010x}: {got:#06x}, want {want:#06x}");
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1449,5 +1575,163 @@ mod gpu {
         }
         assert!(ran > 0, "no SM 6.6 device");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `LARP_F16_HOST` (`super::super::f16_host`): on an AMD card the host's
+    /// conversions give the bits the spelled-out ones give, to nearest even
+    /// (`v_cvt_f16_f32`: `fptrunc` to a native half) and toward zero
+    /// (`v_cvt_pkrtz_f16_f32`: `legacyF32ToF16`). Every exponent of either
+    /// sign with the mantissas around every rounding step of a half
+    /// (normal and denormal: the last bit kept, the half below it, the rest
+    /// below that, in each combination), zeros, f32 denormals, the
+    /// overflow bounds, infinities, NaNs, and floats drawn at random.
+    #[test]
+    fn f16_host_forms_give_the_spelled_out_bits() {
+        use super::super::{TEST_F16_HOST, f16};
+        let mut mantissas: Vec<u32> = vec![0, 0x7F_FFFF, 0x55_5555, 0x2A_AAAA, 0x40_0000, 0x7F_F000, 0x7F_EFFF, 0x7F_F001, 0x7F_E000];
+        for k in 0..23 {
+            let bit = 1u32 << k;
+            mantissas.extend([bit, bit - 1, bit + 1, bit | bit >> 1, bit | bit << 1, bit | bit << 1 | 1, 0x7F_FFFF & !bit, 0x7F_FFFF & !(bit - 1)]);
+        }
+        mantissas.iter_mut().for_each(|m| *m &= 0x7F_FFFF);
+        mantissas.sort_unstable();
+        mantissas.dedup();
+        let mut values: Vec<u32> = Vec::new();
+        for sign in [0u32, 1 << 31] {
+            for exp in 0..=255u32 {
+                values.extend(mantissas.iter().map(|m| sign | exp << 23 | m));
+            }
+        }
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..24_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            values.push(x as u32);
+            // (and in the range of halves, where most of the title's values lie)
+            values.push((x >> 32) as u32 & 0x807F_FFFF | (103 + (x >> 40) as u32 % 40) << 23);
+        }
+        let v1 = u32::from(vgpr(1));
+        // (name, bits, body, whether its sources are halves)
+        let programs: [(&str, u32, Vec<u32>, bool); 7] = [
+            ("v_cvt_f16_f32 v0, v1", f16::NEAREST, vec![vop1(0x0A, 0, vgpr(1))], false),
+            ("v_cvt_f16_f32 v0, v1", f16::NEAREST | f16::TOWARD_ZERO, vec![vop1(0x0A, 0, vgpr(1))], false),
+            ("v_cvt_pkrtz_f16_f32 v0, v1, v2", f16::TOWARD_ZERO, vec![0x2F << 25 | 2 << 9 | v1], false),
+            ("v_add_f16 v0, v1, v2", f16::ARITH, vec![0x32 << 25 | 2 << 9 | v1], true),
+            ("v_sub_f16 v0, v1, v2", f16::ARITH, vec![0x33 << 25 | 2 << 9 | v1], true),
+            ("v_mul_f16 v0, v1, v2", f16::ARITH, vec![0x35 << 25 | 2 << 9 | v1], true),
+            ("v_max_f16 v0, v1, v2", f16::TOWARD_ZERO, vec![0x39 << 25 | 2 << 9 | v1], true),
+        ];
+        // Halves: every exponent of either sign with mantissas of every
+        // length, in pairs whose sums and products round at every place.
+        let mut halves: Vec<u32> = Vec::new();
+        for sign in [0u32, 0x8000] {
+            for exp in 0..32u32 {
+                for m in [0, 1, 2, 3, 0x1FF, 0x200, 0x201, 0x2AA, 0x155, 0x300, 0x3FE, 0x3FF] {
+                    halves.push(sign | exp << 10 | m);
+                }
+            }
+        }
+        let mut pairs: Vec<[u32; 4]> = Vec::new();
+        for (i, &a) in halves.iter().enumerate() {
+            for j in 0..40 {
+                pairs.push([a, halves[(i * 7 + j * 53) % halves.len()], 0, 0]);
+            }
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            pairs.push([a, x as u32 & 0xFFFF, 0, 0]);
+            pairs.push([(x >> 16) as u32 & 0xFFFF, (x >> 32) as u32 & 0xFFFF, 0, 0]);
+            pairs.push([(x >> 16) as u32 & 0xFFFF, (x >> 16) as u32 & 0xFFFF ^ ((x >> 48) as u32 & 0x8003), 0, 0]);
+        }
+        let mut wrong = Vec::new();
+        let mut differ = 0usize;
+        let mut ran = 0;
+        for (name, bit, body, of_halves) in programs {
+            TEST_F16_HOST.set(Some(0));
+            let spelled = build_valu_cs(&body);
+            TEST_F16_HOST.set(Some(bit));
+            let short = build_valu_cs(&body);
+            TEST_F16_HOST.set(None);
+            assert!(short.dxil.len() < spelled.dxil.len(), "{name}: the form is not shorter");
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(false) else { continue };
+            if vendor(&host) != 0x1002 {
+                continue;
+            }
+            // (the second source of a pair of floats: the same values in another order)
+            let floats: Vec<[u32; 4]> = values.iter().zip(values.iter().rev()).map(|(&a, &b)| [a, b, 0, 0]).collect();
+            for cases in if of_halves { &pairs } else { &floats }.chunks(8192) {
+                let want = run(&host, &spelled, cases, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let got = run(&host, &short, cases, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+                ran += 1;
+                for ((case, w), g) in cases.iter().zip(want).zip(got) {
+                    if w != g {
+                        differ += 1;
+                        if wrong.len() < 60 {
+                            wrong.push(format!("{name} ({bit}) of {:#010x} {:#010x}: {g:#010x}, spelled out {w:#010x}", case[0], case[1]));
+                        }
+                    }
+                }
+            }
+        }
+        // The fused multiply-add ([`f16::FMA`]): the host's is the console's
+        // (rounded once), which the default form misses where it rounds twice.
+        {
+            let vop3 = |op: u32, src0: u32, src1: u32, src2: u32| vec![0x35 << 26 | op << 16, src2 << 18 | src1 << 9 | src0];
+            let body = vop3(0x34B, v1, v1 + 1, v1 + 2);
+            let mut triples: Vec<[u32; 4]> = Vec::new();
+            while triples.len() < 60_000 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let (a, b) = (x as u32 & 0xFFFF, (x >> 16) as u32 & 0xFFFF);
+                // (an addend far below or above the product, where the sum has more bits than an f32)
+                let c = (x >> 32) as u32 & 0xFFFF;
+                if super::half_fma(a, b, c).is_some() {
+                    triples.push([a, b, c, 0]);
+                }
+            }
+            TEST_F16_HOST.set(Some(0));
+            let spelled = build_valu_cs(&body);
+            TEST_F16_HOST.set(Some(f16::FMA));
+            let short = build_valu_cs(&body);
+            TEST_F16_HOST.set(None);
+            assert!(short.dxil.len() < spelled.dxil.len(), "v_fma_f16: the form is not shorter");
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(host) = device(false)
+                && vendor(&host) == 0x1002
+            {
+                let (mut twice_differs, mut default_off) = (0, 0);
+                for cases in triples.chunks(8192) {
+                    let default = run(&host, &spelled, cases, None).unwrap_or_else(|e| panic!("v_fma_f16: {e}"));
+                    let got = run(&host, &short, cases, None).unwrap_or_else(|e| panic!("v_fma_f16: {e}"));
+                    ran += 1;
+                    for ((case, d), g) in cases.iter().zip(default).zip(got) {
+                        let (once, twice) = super::half_fma(case[0], case[1], case[2]).unwrap();
+                        twice_differs += usize::from(once != twice);
+                        default_off += usize::from(d != once);
+                        if g != once {
+                            differ += 1;
+                            if wrong.len() < 60 {
+                                wrong.push(format!(
+                                    "v_fma_f16 of {:#06x} {:#06x} {:#06x}: {g:#06x}, the console's {once:#06x}, twice rounded {twice:#06x}, default form {d:#06x}",
+                                    case[0], case[1], case[2]
+                                ));
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "v_fma_f16: of {} triples the default form is off the fused result in {default_off} (a model of two roundings: {twice_differs})",
+                    triples.len()
+                );
+            }
+        }
+        if ran == 0 {
+            eprintln!("no AMD SM 6.6 device; skipped");
+            return;
+        }
+        assert!(wrong.is_empty(), "{differ} differ:\n{}", wrong.join("\n"));
     }
 }

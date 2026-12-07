@@ -227,6 +227,13 @@ pub(crate) mod flags {
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     /// Inline ray queries (`crate::emit::sites`).
     pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
+    /// 16-bit types present (`m_bLowPrecisionPresent`); with
+    /// [`NATIVE_LOW_PRECISION`] they are native ones.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    /// Native 16-bit types (SM 6.2, DXC's `-enable-16bit-types`; `SFI0`
+    /// 0x4_0000 with [`LOW_PRECISION`]). For `emit::f16_host`; the bits as
+    /// in ReVIctory (victory-shader `flags`, GPL-3.0).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     /// Rasterizer-ordered views (`Shader::ordered_views`).
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
@@ -830,7 +837,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::SELECTS);
+        let passes = super::shader_opt()
+            & (super::bitcode::opt::MODULE | super::bitcode::opt::SELECTS | super::bitcode::opt::HOIST);
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -841,12 +849,15 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION, used.low_precision),
             ] {
                 if !used {
                     self.flags &= !flag;
                 }
             }
         }
+        self.m.native16 = self.flags & flags::NATIVE_LOW_PRECISION != 0;
+        super::LAST_CENSUS.set(Some(self.m.census()));
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1209,6 +1220,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

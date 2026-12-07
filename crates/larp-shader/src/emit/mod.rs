@@ -199,6 +199,9 @@ pub fn loop_report() -> bool {
 ///   (through instructions nothing else reads) take that select's arm of
 ///   the same side (`bitcode::opt::SELECTS`, from ReVIctory); not on
 ///   unless asked: `255` is every pass with it.
+///   256 a value computed where it is first sure to be computed, once
+///   for the branches and the code after them that each computed it
+///   (`bitcode::opt::HOIST`); not on unless asked: `511` is every pass.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -216,7 +219,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & (bitcode::opt::ALL | bitcode::opt::SELECTS))
+    parsed.map_or(bitcode::opt::ALL, |n| n & (bitcode::opt::ALL | bitcode::opt::SELECTS | bitcode::opt::HOIST))
 }
 
 /// `LARP_ADDR_FOLD`: buffer byte offsets made without the operations that
@@ -312,8 +315,77 @@ pub mod rdna {
     pub const ALL: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
 }
 
+/// `LARP_F16_HOST`, on an AMD host: which of the console's conversions of a
+/// float to 16 bits are shorter than the forty integer operations that spell
+/// one out, or the host's own (`lower.rs` `f16_bits`; a set of
+/// [`f16`]'s bits, decimal or `0x` hex; unset or `0`: none, as before).
+/// Every 16-bit float result goes through one (`v_mul_f16`, `v_fma_mix*`,
+/// `v_pk_*_f16`, `v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, d16 loads).
+/// Nothing on other hosts.
+///
+/// The results are the console's to the bit where the card's conversions
+/// are the console's own instructions (`v_cvt_f16_f32` with the default
+/// rounding, `v_cvt_pkrtz_f16_f32`), which is how AMD's compiler writes
+/// them: checked on the card by `buffer_tests`
+/// (`f16_host_forms_give_the_spelled_out_bits`). The idea of native halves
+/// is ReVIctory's (`VICTORY_NATIVE_FP16`, victory-shader, GPL-3.0), which
+/// also computes in them; here only the conversion is the host's, and the
+/// arithmetic stays in f32 as before.
+///
+/// The host's vendor is read at each call. Part of the translation: the
+/// shader cache keys on it ([`codegen_key`]).
+pub fn f16_host() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_F16_HOST.get() {
+        return bits;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let value = std::env::var("LARP_F16_HOST").ok();
+        value
+            .as_deref()
+            .map(str::trim)
+            .and_then(|v| match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            })
+            .map_or(0, |n| n & f16::ALL)
+    });
+    if lower::host_is_amd() { asked } else { 0 }
+}
+
+/// The bits of [`f16_host`].
+pub mod f16 {
+    /// To nearest even: one float addition does the rounding (`lower.rs`
+    /// `f16_nearest`, 21 operations for 45). Exact on any host whose
+    /// addition is IEEE 754's.
+    pub const NEAREST: u32 = 1;
+    /// Toward zero (`v_cvt_pkrtz_f16_f32`, MODE set so, or a value that is
+    /// a half already): the host's `legacyF32ToF16`, which AMD's compiler
+    /// makes the console's own conversion of (toward zero, the largest half
+    /// past the range, a NaN's payload kept). `fptrunc` to a native half
+    /// rounds toward zero there as well, so it is no use for
+    /// [`NEAREST`].
+    pub const TOWARD_ZERO: u32 = 2;
+    /// Sums and products of two halves (`v_add_f16`, `v_mul_f16`,
+    /// `v_pk_add_f16`, `v_pk_mul_f16`...) in the host's native 16-bit floats
+    /// (SM 6.2; the shader then declares native low-precision types), where
+    /// they round to nearest even.
+    pub const ARITH: u32 = 4;
+    /// `v_fma_f16`, `v_fmac_f16` and `v_pk_fma_f16` as the host's fused
+    /// multiply-add of native halves (`dx.op.tertiary.f16` FMad, which
+    /// AMD's compiler makes `v_fma_f16` of): the console's result, rounded
+    /// once. Not the same bits as without the switch in every case: the
+    /// default form adds in f32 and rounds to a half after, twice in all,
+    /// which is one last place off the console where the f32 sum lands
+    /// midway between two halves (`buffer_tests`
+    /// `f16_host_forms_give_the_spelled_out_bits` counts them).
+    pub const FMA: u32 = 8;
+    pub const ALL: u32 = NEAREST | TOWARD_ZERO | ARITH | FMA;
+}
+
 /// The code generation switches in effect on this host that change the
-/// translation ([`addr_fold`], [`rdna_float`]), for the shader cache's key:
+/// translation ([`addr_fold`], [`rdna_float`], [`f16_host`]), for the shader cache's key:
 /// nothing when none does, so the keys of a run without them stay as they
 /// were.
 pub fn codegen_key() -> Option<String> {
@@ -326,7 +398,26 @@ pub fn codegen_key() -> Option<String> {
     if rdna != 0 {
         parts.push(format!("LARP_RDNA_FLOAT={rdna}"));
     }
+    let f16 = f16_host();
+    if f16 != 0 {
+        parts.push(format!("LARP_F16_HOST={f16}"));
+    }
     (!parts.is_empty()).then(|| parts.join(";"))
+}
+
+/// The names of [`take_census`]'s counts.
+pub const CENSUS: [&str; 9] = ["blocks", "selects", "compares", "integer", "float", "casts", "calls", "other", "phis"];
+
+thread_local! {
+    static LAST_CENSUS: std::cell::Cell<Option<[u32; 9]>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the last program emitted on this thread writes, by kind
+/// ([`CENSUS`]: its blocks, each with one terminator, and its instructions),
+/// once: for measuring what a code generation switch is worth
+/// (`larp translate`).
+pub fn take_census() -> Option<[u32; 9]> {
+    LAST_CENSUS.take()
 }
 
 #[cfg(test)]
@@ -335,6 +426,8 @@ thread_local! {
     pub(crate) static TEST_ADDR_FOLD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// [`rdna_float`] for the tests on this thread.
     pub(crate) static TEST_RDNA_FLOAT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// [`f16_host`] for the tests on this thread.
+    pub(crate) static TEST_F16_HOST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
