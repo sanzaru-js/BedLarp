@@ -1141,12 +1141,50 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// Limits concurrent archive reads independently of the workers that decode them.
+struct FileReadLimit {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl FileReadLimit {
+    fn acquire(&self) -> FileReadPermit<'_> {
+        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = self.ready.wait_while(available, |n| *n == 0).unwrap_or_else(|e| e.into_inner());
+        *available -= 1;
+        FileReadPermit(self)
+    }
+}
+
+struct FileReadPermit<'a>(&'a FileReadLimit);
+
+impl Drop for FileReadPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+fn file_read_limit() -> Option<&'static FileReadLimit> {
+    static LIMIT: OnceLock<Option<FileReadLimit>> = OnceLock::new();
+    LIMIT.get_or_init(|| {
+        let value = std::env::var("LARP_DSTORAGE_FILE_READS").ok()?;
+        let Ok(reads @ 1..=64) = value.trim().parse::<usize>() else {
+            tracing::warn!(%value, "dstorage: LARP_DSTORAGE_FILE_READS must be between 1 and 64");
+            return None;
+        };
+        tracing::info!(reads, "dstorage: concurrent archive reads limited");
+        Some(FileReadLimit { available: Mutex::new(reads), ready: Condvar::new() })
+    }).as_ref()
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
+    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
