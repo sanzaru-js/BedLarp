@@ -2013,7 +2013,6 @@ fn create() -> windows::core::Result<Host> {
                 driver = %driver,
                 byte_offset_views,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
-                on_wine = wine,
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
                 heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
