@@ -457,15 +457,49 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        if let Some(priority) = worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()) {
+                            // SAFETY: a plain call on our own thread.
+                            unsafe {
+                                windows_sys::Win32::System::Threading::SetThreadPriority(
+                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                    priority,
+                                );
+                            }
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        if let Some(priority) = worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()) {
+            tracing::info!(priority, "dstorage: workers' thread priority (LARP_DSTORAGE_PRIORITY)");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
     Some(scheduler)
+}
+
+// Ported from ByBogdy/victory-bogdy 58b24c9 (GPL-3.0; `BOGDY_DSTORAGE_PRIORITY`, Bogdy's own).
+/// The thread priority `LARP_DSTORAGE_PRIORITY` (unset: the workers keep
+/// the normal priority they always had) asks for: `below` (below normal),
+/// `lowest`, or `above` (above normal: reads and decoding of streamed assets
+/// win the processor over the title's recording threads, for an A/B of
+/// objects that appear late); anything else leaves it. Decoding and reading
+/// in bursts beside the title's recording threads: an A/B for the stalls
+/// while driving.
+fn worker_priority(asked: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+    };
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("above" | "above_normal") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+        Some("below" | "below_normal") => Some(THREAD_PRIORITY_BELOW_NORMAL),
+        Some("lowest") => Some(THREAD_PRIORITY_LOWEST),
+        _ => None,
+    }
 }
 
 impl Scheduler {
@@ -1325,5 +1359,21 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+}
+
+#[cfg(test)]
+mod worker_priority_tests {
+    use super::worker_priority;
+
+    #[test]
+    fn should_change_the_priority_only_for_a_known_word() {
+        assert_eq!(worker_priority(None), None);
+        assert_eq!(worker_priority(Some("normal")), None);
+        assert_eq!(worker_priority(Some("")), None);
+        assert_eq!(worker_priority(Some(" Below ")), Some(-1));
+        assert_eq!(worker_priority(Some("lowest")), Some(-2));
+        assert_eq!(worker_priority(Some(" Above ")), Some(1));
+        assert_eq!(worker_priority(Some("above_normal")), Some(1));
     }
 }
