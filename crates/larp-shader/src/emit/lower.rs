@@ -5057,9 +5057,15 @@ impl<'a> Lower<'a> {
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
+    /// With `LARP_RDNA_FLOAT` bit 1 ([`super::rdna::MAX_MIN`]) on an AMD
+    /// host the host's operation alone, which AMD's compiler makes
+    /// `v_max_f32` of (ReVIctory `max_min`).
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if super::rdna_float() & super::rdna::MAX_MIN != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5224,8 +5230,31 @@ impl<'a> Lower<'a> {
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
+    ///
+    /// With `LARP_RDNA_FLOAT` bit 4 ([`super::rdna::MED3`]) on an AMD host,
+    /// of a value and two ordered constants (not NaN, not equal): the
+    /// maximum with the lower constant, then the minimum with the higher;
+    /// a NaN gives the lower constant either way (ReVIctory `med3`).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if super::rdna_float() & super::rdna::MED3 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_value(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary(35, v, low);
+                return self.binary(36, t, high);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5245,9 +5274,17 @@ impl<'a> Lower<'a> {
     /// here (some give 1.0). Comparing against a `threshold` distinct from
     /// `below_one` prevents drivers (observed on NVIDIA) from folding
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
+    ///
+    /// With `LARP_RDNA_FLOAT` bit 8 ([`super::rdna::FRACT`]) on an AMD host,
+    /// of 32 bits: the host's Frc alone, which AMD's compiler makes
+    /// `v_fract_f32` of (ReVIctory `fract`). Not of halves (their largest
+    /// value below 1.0 is not the f32's).
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if super::rdna_float() & super::rdna::FRACT != 0 && below_one.to_bits() == 0x3F7F_FFFF {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -5302,12 +5339,26 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    ///
+    /// With `LARP_RDNA_FLOAT` bit 2 ([`super::rdna::LEGACY`]) on an AMD host,
+    /// the plain product where a factor is a constant that is neither 0
+    /// nor an infinity nor a NaN: the legacy rule's +0 is then the plain
+    /// product's zero of either sign (the other factor is ±0, or a
+    /// denormal the host flushes in both), and every other product is the
+    /// plain one. Never on what a factor read from memory may hold
+    /// (ReVIctory's `LegacyMul::Data` takes such values to be finite).
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if super::rdna_float() & super::rdna::LEGACY != 0 {
+            let finite = |l: &Self, x: V| l.s.m.float_value(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            if finite(self, a) || finite(self, b) {
+                return m;
+            }
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);

@@ -324,6 +324,52 @@ impl Module {
         }
     }
 
+    /// The value of a float constant as the lowering makes one (a float
+    /// constant, or the bits of an i32 constant read as a float, either
+    /// with the absolute value or the negation the lowering makes of a
+    /// source); `None` for anything else. For `LARP_RDNA_FLOAT`
+    /// (`emit::rdna_float`).
+    pub fn float_value(&self, v: V) -> Option<f32> {
+        self.float_value_within(v, 4)
+    }
+
+    fn float_value_within(&self, v: V, depth: u32) -> Option<f32> {
+        let is_f32 = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Float;
+        match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Float(bits)) if is_f32(ty) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if !is_f32(inst.ty) {
+                    return None;
+                }
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, x) => {
+                        let n = self.int_value(*x)?;
+                        (self.int_width(self.type_of(*x)) == Some(32)).then(|| f32::from_bits(n as u32))
+                    }
+                    // `fsub -0.0, x`: a source's negation.
+                    Op::Bin(Bin::Sub, z, x)
+                        if self.float_value_within(*z, 0).map(f32::to_bits) == Some(0x8000_0000) =>
+                    {
+                        self.float_value_within(*x, depth - 1).map(|x| -x)
+                    }
+                    // FAbs: a source's absolute value.
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && args.first().and_then(|&o| self.int_value(o)) == Some(6) =>
+                    {
+                        self.float_value_within(*args.get(1)?, depth - 1).map(f32::abs)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// An upper bound of the unsigned 32-bit integer `v` that holds for
     /// every input, from what it is made of (constants, masks, shifts,
     /// sums that cannot pass 2^32, selects, unsigned minima); 2^32 - 1
@@ -1757,5 +1803,37 @@ mod tests {
         assert_eq!(m.upper_bound(wide), 0xff);
         let signed = m.cast(b, Cast::SExt, byte, i32t);
         assert_eq!(m.upper_bound(signed), any);
+    }
+
+    /// `LARP_RDNA_FLOAT`'s constants (`Module::float_value`): as the
+    /// lowering makes them, with a source's modifiers.
+    #[test]
+    fn float_values_as_the_lowering_makes_them() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let b = m.new_block();
+        let half = m.f32(0.5f32.to_bits());
+        assert_eq!(m.float_value(half), Some(0.5));
+        let bits = m.i32((-2.0f32).to_bits());
+        let as_float = m.cast(b, Cast::Bitcast, bits, f32t);
+        assert_eq!(m.float_value(as_float), Some(-2.0));
+        let un_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let _ = m.ptr(un_ty);
+        let unary = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+        let six = m.i32(6);
+        let abs = m.call(b, unary, vec![six, as_float]);
+        assert_eq!(m.float_value(abs), Some(2.0));
+        let minus_zero = m.f32(0x8000_0000);
+        let neg = m.bin(b, Bin::Sub, minus_zero, abs);
+        assert_eq!(m.float_value(neg), Some(-2.0));
+        // Not a constant: another unary, a float of no constant.
+        let seven = m.i32(7);
+        let other = m.call(b, unary, vec![seven, as_float]);
+        assert_eq!(m.float_value(other), None);
+        let one = m.f32(1.0f32.to_bits());
+        let sub = m.bin(b, Bin::Sub, one, abs);
+        assert_eq!(m.float_value(sub), None);
+        assert_eq!(m.float_value(bits), None);
     }
 }

@@ -258,8 +258,59 @@ fn parse_addr_fold(value: Option<&str>) -> u32 {
     }
 }
 
+/// `LARP_RDNA_FLOAT`, on an AMD host: which of the console's float
+/// instructions are written as the one host operation AMD's compiler makes
+/// the same instruction of, instead of spelled out in operations every host
+/// agrees on (a set of [`rdna`]'s bits, decimal or `0x` hex; unset or `0`:
+/// none, as before). Nothing on other hosts. From ReVIctory's
+/// `VICTORY_RDNA_FLOAT` (victory-shader `emit::rdna_float`, GPL-3.0), where
+/// they are on by default on RDNA hosts.
+///
+/// The host's vendor is read at each call. Part of the translation: the
+/// shader cache keys on it ([`codegen_key`]).
+pub fn rdna_float() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_RDNA_FLOAT.get() {
+        return bits;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let value = std::env::var("LARP_RDNA_FLOAT").ok();
+        value
+            .as_deref()
+            .map(str::trim)
+            .and_then(|v| match v.strip_prefix("0x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => v.parse().ok(),
+            })
+            .map_or(0, |n| n & rdna::ALL)
+    });
+    if lower::host_is_amd() { asked } else { 0 }
+}
+
+/// The bits of [`rdna_float`]. Each differs from the spelled-out form at
+/// most in the sign of a zero result.
+pub mod rdna {
+    /// `v_max_f32` and the like: the host's FMax and FMin, without the code
+    /// that orders -0 below +0.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32` and the like (0 times anything is +0): the plain
+    /// product where a factor is a constant that is neither 0 nor an
+    /// infinity nor a NaN (the other factor's 0 then gives a zero of either
+    /// sign). Never on a factor read from memory: ReVIctory's forms that
+    /// take such values to be finite are not ported.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` of a value between two ordered constants: a minimum of a
+    /// maximum (a NaN gives the lower constant either way).
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: the host's Frc as it is (AMD's compiler makes
+    /// `v_fract_f32` of it, which stays below 1.0).
+    pub const FRACT: u32 = 8;
+    pub const ALL: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
+}
+
 /// The code generation switches in effect on this host that change the
-/// translation ([`addr_fold`]), for the shader cache's key:
+/// translation ([`addr_fold`], [`rdna_float`]), for the shader cache's key:
 /// nothing when none does, so the keys of a run without them stay as they
 /// were.
 pub fn codegen_key() -> Option<String> {
@@ -268,6 +319,10 @@ pub fn codegen_key() -> Option<String> {
     if fold != 0 {
         parts.push(format!("LARP_ADDR_FOLD={fold}"));
     }
+    let rdna = rdna_float();
+    if rdna != 0 {
+        parts.push(format!("LARP_RDNA_FLOAT={rdna}"));
+    }
     (!parts.is_empty()).then(|| parts.join(";"))
 }
 
@@ -275,6 +330,8 @@ pub fn codegen_key() -> Option<String> {
 thread_local! {
     /// [`addr_fold`] for the tests on this thread.
     pub(crate) static TEST_ADDR_FOLD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// [`rdna_float`] for the tests on this thread.
+    pub(crate) static TEST_RDNA_FLOAT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1535,7 +1592,7 @@ mod shader_opt_tests {
 
 #[cfg(test)]
 mod codegen_switch_tests {
-    use super::{ADDR_FOLD, ADDR_NO_CLAMP, TEST_ADDR_FOLD, codegen_key, parse_addr_fold};
+    use super::{ADDR_FOLD, ADDR_NO_CLAMP, TEST_ADDR_FOLD, TEST_RDNA_FLOAT, codegen_key, parse_addr_fold, rdna};
 
     #[test]
     fn addr_fold_reads_its_values() {
@@ -1552,11 +1609,18 @@ mod codegen_switch_tests {
     #[test]
     fn switches_off_add_nothing_to_the_key() {
         TEST_ADDR_FOLD.set(Some(0));
+        TEST_RDNA_FLOAT.set(Some(0));
         assert_eq!(codegen_key(), None);
         TEST_ADDR_FOLD.set(Some(ADDR_FOLD));
         assert_eq!(codegen_key().as_deref(), Some("LARP_ADDR_FOLD=1"));
         TEST_ADDR_FOLD.set(Some(ADDR_FOLD | ADDR_NO_CLAMP));
         assert_eq!(codegen_key().as_deref(), Some("LARP_ADDR_FOLD=3"));
         TEST_ADDR_FOLD.set(None);
+        TEST_RDNA_FLOAT.set(Some(rdna::MAX_MIN | rdna::FRACT));
+        assert_eq!(codegen_key().as_deref(), Some("LARP_RDNA_FLOAT=9"));
+        TEST_ADDR_FOLD.set(Some(ADDR_FOLD));
+        assert_eq!(codegen_key().as_deref(), Some("LARP_ADDR_FOLD=1;LARP_RDNA_FLOAT=9"));
+        TEST_ADDR_FOLD.set(None);
+        TEST_RDNA_FLOAT.set(None);
     }
 }
