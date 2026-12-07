@@ -1226,6 +1226,41 @@ impl HostHeap {
         true
     }
 
+    /// Makes null every title slot that shows one of the resources at `gone` (host copies of textures the
+    /// title released, `super::released`): under the lock every making holds, as [`HostHeap::unmake_shown`]
+    /// does; how many.
+    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> u32 {
+        use windows::core::Interface;
+        if self.sampler {
+            return 0;
+        }
+        let shows = |index: usize| {
+            self.kept[index]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
+        };
+        let mut n = 0;
+        for index in 0..(self.count as usize).min(self.kept.len()) {
+            if !shows(index) {
+                continue;
+            }
+            let _stripe = self.made_locks[index & (MADE_STRIPES - 1)].0.lock().unwrap_or_else(|e| e.into_inner());
+            if !shows(index) {
+                continue;
+            }
+            self.unmake(index as u32);
+            // A slot not counted made keeps what it shows past `unmake`.
+            if shows(index) {
+                null_view(self.cpu(index as u32));
+                self.keep(index as u32, None);
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
