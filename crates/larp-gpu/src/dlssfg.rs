@@ -2950,7 +2950,13 @@ pub(crate) fn line() {
         let title = take(&TITLE_FRAMES);
         let presented = take(&PRESENTED);
         let generated: u64 = GENERATED.iter().map(take).sum();
-        let (dropped, late) = (take(&DROPPED), take(&LATE));
+        // (Not taken: `shown_pacing` reads the two as running sums.)
+        static SAID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+        let since = |v: &AtomicU64, said: &AtomicU64| {
+            let now = v.load(Relaxed);
+            now.wrapping_sub(said.swap(now, Relaxed))
+        };
+        let (dropped, late) = (since(&DROPPED, &SAID[0]), since(&LATE, &SAID[1]));
         let aside = take(&NO_INPUTS) + take(&NO_CAMERA) + take(&STEPPED_ASIDE) + FAILED.iter().map(take).sum::<u64>();
         let waits: [u64; 4] = std::array::from_fn(|i| take(&WAITS_US[i]));
         let stamped: [[u64; 3]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| take(&STAMPED[k][i])));
