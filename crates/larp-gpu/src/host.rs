@@ -2232,6 +2232,18 @@ pub(crate) struct HostList {
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// A command of the title's that may record work for the card (a draw,
+    /// dispatch, copy, clear, resolve, barrier, query, pipeline sync), or
+    /// work of the layer's in the middle of the title's recording (the
+    /// upscalers, the ray-tracing builds), was recorded since the list was
+    /// last opened ([`HostList::worked`]). Set and states alone leave it
+    /// false: with the rest of [`HostList::card_empty`], what tells a list
+    /// the card need not run (`LARP_FEWER_LISTS`).
+    work: std::sync::atomic::AtomicBool,
+    /// Its last submission left it out as one with nothing for the card
+    /// ([`HostList::card_empty`]): it did not run, and its timestamps were
+    /// not taken (`crate::cardzones::landed`).
+    left_out: std::sync::atomic::AtomicBool,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -6545,6 +6557,8 @@ impl Host {
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
+                work: std::sync::atomic::AtomicBool::new(false),
+                left_out: std::sync::atomic::AtomicBool::new(false),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -8962,9 +8976,15 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            // A group may hold no list: its lists were left out as empty
+            // (`crate::queues::fewer_lists`). Its signal still marks where
+            // its bottom-of-pipe writes count from.
+            if end > start {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
+            crate::queues::group(queue, end > start);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -9652,6 +9672,12 @@ impl Host {
                 });
             }
             let repeat = list.repeat();
+            // A title list of a submission sent ahead with nothing for the
+            // card ([`HostList::card_empty`], read before its prelude takes
+            // its fills): counted, and with `LARP_FEWER_LISTS=1` not sent
+            // (`crate::queues::fewer_lists`).
+            let title = late && !own && fits && !list.released() && crate::queues::count_lists();
+            let mut empty = title && list.card_empty();
             if fits
                 && repeat.again
                 && repeat.syncs
@@ -9661,6 +9687,7 @@ impl Host {
             }
             if fits && let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
+                empty = false;
             }
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
@@ -9678,7 +9705,18 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                if title {
+                    crate::queues::title_list(empty);
+                }
+                if empty && crate::queues::fewer_lists() {
+                    // Not run: what it leaves (its bottom-of-pipe writes)
+                    // counts from its group's signal as before, the group
+                    // being sent even with no list of its own
+                    // ([`Host::send_groups`]).
+                    list.left_out.store(true, Ordering::Relaxed);
+                } else {
+                    lists.push(list.list.cast().ok());
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10473,6 +10511,8 @@ impl HostList {
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
+            self.work.store(false, Ordering::Relaxed);
+            self.left_out.store(false, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -10986,6 +11026,68 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// A command that may record work for the card was recorded into the
+    /// list ([`HostList::work`]).
+    #[inline]
+    pub(crate) fn worked(&self) {
+        if !self.work.load(Ordering::Relaxed) {
+            self.work.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the card need not run the list, closed: no command that may
+    /// record work for it ([`HostList::work`]), and nothing of what such a
+    /// command leaves for the submission or the close (steps, uploads,
+    /// textures named or moved, read-backs, queries, the indirect budget,
+    /// the copies behind, fills at the close or on the card, a hudless
+    /// copy). The state set on it, the objects kept for that, and its
+    /// bottom-of-pipe writes (done on the CPU once its flight has run, from
+    /// its group's signal) need no run. A list cut at a wait or at a
+    /// bottom-of-pipe write (`crate::list`) often ends so: the part after
+    /// the title's last write of a list, or a list that holds the write
+    /// alone.
+    pub(crate) fn card_empty(&self) -> bool {
+        if self.work.load(Ordering::Relaxed) || self.hudless.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        {
+            let d = self.deferred();
+            if !(d.copies.is_empty()
+                && d.uploads.is_empty()
+                && d.copies_held.is_empty()
+                && d.held.is_empty()
+                && d.textures.is_empty()
+                && d.backs.is_empty()
+                && d.wrote.is_empty()
+                && d.texture_backs.is_empty()
+                && d.readbacks.is_empty()
+                && d.readback_backs.is_empty()
+                && d.open_uses.is_empty()
+                && d.at_close.is_empty()
+                && !d.budget_zeroed
+                && d.indirect_used == 0)
+            {
+                return false;
+            }
+        }
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.away.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|c| c.1 == 0)
+            && self.scratch.lock().unwrap_or_else(|e| e.into_inner()).used == 0
+            && crate::query::unused(self)
+    }
+
+    /// Whether its last submission left it out ([`HostList::card_empty`]).
+    pub(crate) fn left_out(&self) -> bool {
+        self.left_out.load(Ordering::Relaxed)
     }
 
     /// Notes a pipeline the list binds.

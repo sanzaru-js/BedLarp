@@ -118,6 +118,82 @@ pub(crate) fn async_compute() -> bool {
     })
 }
 
+/// `LARP_FEWER_LISTS=1`: a submission sent ahead (`crate::host::late`)
+/// leaves out the title's host lists that hold nothing for the card
+/// (`crate::host::HostList::card_empty`: no command of the title's that may
+/// record work for it, only state set and bottom-of-pipe writes). The
+/// title's lists are cut into host lists at their value waits and at their
+/// writes a value wait has named (`crate::list`), and the part after the
+/// title's last such write, or a part that holds the write alone, is often
+/// one of them. Each list the card runs costs it the time from one list to
+/// the next (LARP_CARD_TIMES: "between lists: lists of one submission");
+/// a group a list ends at a write still gets its signal, with no
+/// `ExecuteCommandLists` if all its lists were left out. Off by default.
+pub(crate) fn fewer_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_FEWER_LISTS").is_some_and(|v| v == "1");
+        tracing::info!(on, "host lists: the title's host lists with nothing for the card are left out (LARP_FEWER_LISTS)");
+        on
+    })
+}
+
+/// Whether the title's host lists are looked at for [`title_list`]: with
+/// [`fewer_lists`], or to count them (`LARP_CARD_TIMES`).
+pub(crate) fn count_lists() -> bool {
+    fewer_lists() || crate::cardzones::times()
+}
+
+/// Since the last report ([`lists_report`]): the title's host lists a
+/// submission sent ahead took; of them, those with nothing for the card
+/// (left out with [`fewer_lists`]); per host queue, groups of a submission
+/// ended at a bottom-of-pipe write before its last (each an
+/// `ExecuteCommandLists` and a signal), and of them those with no list of
+/// their own (a signal alone).
+static LISTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A submission sent ahead took a title host list; `empty`: one with
+/// nothing for the card. Counted where [`count_lists`].
+pub(crate) fn title_list(empty: bool) {
+    if count_lists() {
+        LISTS[0].fetch_add(1, Relaxed);
+        if empty {
+            LISTS[1].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// A submission sent ahead to host queue `queue` closed a group at a
+/// bottom-of-pipe write before its last; `sent`: with lists of its own (an
+/// `ExecuteCommandLists`), else a signal alone.
+pub(crate) fn group(queue: usize, sent: bool) {
+    if count_lists() {
+        LISTS[2 + queue].fetch_add(1, Relaxed);
+        if !sent {
+            LISTS[4 + queue].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// With `LARP_CARD_TIMES`, behind the card's time by what ran: the title's
+/// host lists per frame and what [`fewer_lists`] does or would leave out.
+pub(crate) fn lists_report(frames: f64) {
+    let n = LISTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "host lists (LARP_CARD_TIMES), per frame over {frames:.0} frames: the title's host lists in submissions sent \
+         ahead {:.1}, of them with nothing for the card {:.1} ({} with LARP_FEWER_LISTS=1); groups ended at a \
+         bottom-of-pipe write before a submission's last (an ExecuteCommandLists and a signal each), graphics \
+         queue {:.1}, compute queue {:.1}, of them with no list of their own (a signal alone) {:.1} and {:.1}",
+        n[0],
+        n[1],
+        if fewer_lists() { "left out" } else { "would be left out" },
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+    );
+}
+
 /// Async compute was turned off for the lists made from here on: a list on
 /// the compute queue needed a graphics-only command ([`refused`]).
 static OFF: AtomicBool = AtomicBool::new(false);

@@ -1334,6 +1334,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Work for the card, whatever the title recorded beside it.
+        list.worked();
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);

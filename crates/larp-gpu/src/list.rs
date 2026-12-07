@@ -187,6 +187,34 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
+/// A command of the title's that may record work for the card is being
+/// recorded into list `this`: its host list is told
+/// (`crate::host::HostList::worked`) at once and again when the command is
+/// done, as the command may go on in a new host list ([`direct_for`]).
+/// What only sets state, waits or writes at the bottom of the pipe takes
+/// none: a host list with nothing else may be left out of its submission
+/// (`crate::queues::fewer_lists`).
+pub(crate) struct Work(This);
+
+impl Work {
+    pub(crate) fn on(this: This) -> Work {
+        Work::mark(this);
+        Work(this)
+    }
+
+    fn mark(this: This) {
+        if let Some(list) = host_list(this) {
+            list.worked();
+        }
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        Work::mark(self.0);
+    }
+}
+
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
@@ -229,6 +257,8 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    // Work of the layer's in the title's recording (`crate::rt`).
+    host.worked();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -1121,6 +1151,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     // As for the enhanced barriers ([`barrier_groups`]): a transition a
     // compute list cannot hold sends the recording to a direct list.
@@ -1299,6 +1330,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1325,6 +1357,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     direct_for_copy(this, &[dst, src]);
     let Some(list) = host_list(this) else {
@@ -1364,6 +1397,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    let _work = Work::on(this);
     copy_resource(this, dst, src);
 }
 
@@ -1389,6 +1423,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1744,6 +1779,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    let _work = Work::on(this);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1755,6 +1791,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     direct_for(this, "a resolve");
     if let Some(list) = host_list(this)
@@ -1829,6 +1866,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     direct_for(this, "a render target clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1884,6 +1922,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     direct_for(this, "a depth-stencil clear");
@@ -1934,6 +1973,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2002,6 +2042,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
@@ -2013,6 +2054,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    let _work = Work::on(this);
     // An occlusion query counts draws: not on a compute list ([`direct_for`]).
     if kind == crate::query::OCCLUSION {
         direct_for(this, "an occlusion query");
@@ -2024,6 +2066,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    let _work = Work::on(this);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2050,6 +2093,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2125,6 +2169,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _work = Work::on(this);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2397,6 +2442,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        let _work = super::Work::on(this);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::direct_for(this, "a draw");
@@ -2405,18 +2451,21 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _work = super::Work::on(this);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        let _work = super::Work::on(this);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _work = super::Work::on(this);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2436,6 +2485,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        let _work = super::Work::on(this);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2454,6 +2504,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        let _work = super::Work::on(this);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::direct_for(this, "an indexed draw");
@@ -2488,6 +2539,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2688,6 +2740,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _work = Work::on(this);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]

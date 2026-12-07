@@ -614,7 +614,9 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    // A list its submission left out did not run: its timestamps were not
+    // taken (`crate::queues::fewer_lists`).
+    if !on() || list.left_out() {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -839,6 +841,9 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // On the graphics queue, the time a list was the queue's and not begun,
+    // by the last kind of work before it: all of them.
+    let mut afters: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -897,6 +902,11 @@ pub(crate) fn report() {
         if queue == crate::queues::GRAPHICS {
             let mut after: Vec<(String, Sum)> = gaps.after.into_iter().collect();
             after.sort_by_key(|(_, s)| std::cmp::Reverse(s.ticks));
+            // All of them on a line of their own, the three heaviest among
+            // the forty too.
+            afters.extend(after.iter().filter(|(_, s)| s.stretches > 0).map(|(name, s)| {
+                format!("{name} {:.3} ({:.1}, {:.3})", ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest))
+            }));
             for (name, s) in after.into_iter().take(3) {
                 gap(s, format!("{BETWEEN}: a list the queue had and not begun, after {name}"));
             }
@@ -922,7 +932,22 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    // The layer's own lists, every kind (most are too light for the forty):
+    // how often they run says how many lists and sends of the layer's a
+    // frame has.
+    let layers: Vec<String> = all
+        .iter()
+        .filter(|(_, _, _, name)| name.starts_with("layer: "))
+        .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+        .collect();
+    tracing::info!(
+        "the layer's own work by kind (LARP_CARD_TIMES), as ms a frame (stretches a frame, the longest stretch in \
+         ms): {}; the time a list was the graphics queue's and not begun, by the last kind of work before it: {}",
+        layers.join("; "),
+        afters.join("; ")
+    );
     crate::framewaits::report(frames);
+    crate::queues::lists_report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {

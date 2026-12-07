@@ -577,6 +577,14 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
+/// Whether `list` took no host query slot and holds no title query open
+/// or answer since its reset: its close resolves nothing, and no answer
+/// waits for it to run (`crate::host::HostList::card_empty`).
+pub(crate) fn unused(list: &crate::host::HostList) -> bool {
+    let q = list.queries().state();
+    q.used == 0 && q.open.is_empty() && q.segment.is_none() && q.held.is_empty()
+}
+
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
     let mut q = list.queries().state();
