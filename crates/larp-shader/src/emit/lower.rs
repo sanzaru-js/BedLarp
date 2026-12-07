@@ -2728,7 +2728,42 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
+    if native_wave64_program(super::by_hash::current_hash()) {
+        return false;
+    }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+// Ported from ByBogdy/victory-bogdy 58b24c9 (V1.3, GPL-3.0), "fix(shader): hair shadow masks
+// use waves of 64 on cards that have them" (larp issue #386; the program is the one larp
+// 3782be1c gave its wave-wide rule).
+/// The card's own widest wave (`WaveLaneCountMax`), which [`set_host_max_wave`] may be told
+/// to ignore (`LARP_HOST_MAX_WAVE=32`). 0: not told.
+static CARD_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_card_max_wave(lanes: u32) {
+    CARD_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `CS_GenerateShadowMasks_HairOnly` and its two other builds.
+const HAIR_SHADOW_MASKS: [u64; 3] = [0x0a5ecfee6b79e13b, 0xbc76_c37f_9fa3_672b, 0x12b0_005a_30bc_18a9];
+
+/// Whether `hash` is translated for waves of 64 on a card that has them though the run uses
+/// waves of 32 (`LARP_HOST_MAX_WAVE=32`; larp issue #386). In the 32-lane form the two host
+/// waves exchange through group memory with 172 group barriers inside a loop: one dispatch
+/// went from about 1 ms to 30-85 ms with faces close to the camera on an RX 9060 XT (Bogdy's
+/// measurement). `LARP_HAIR_WAVE64=1` turns it on (off by default: not tested here; a run
+/// with the card's own waves of 64 is not changed either way).
+pub fn native_wave64_program(hash: u64) -> bool {
+    HAIR_SHADOW_MASKS.contains(&hash) && hair_wave64_on()
+}
+
+/// Whether [`native_wave64_program`] applies on this host.
+pub fn hair_wave64_on() -> bool {
+    static SWITCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    CARD_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) >= 64
+        && HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+        && *SWITCH.get_or_init(|| std::env::var("LARP_HAIR_WAVE64").is_ok_and(|v| v.trim() == "1"))
 }
 
 thread_local! {

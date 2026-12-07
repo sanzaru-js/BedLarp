@@ -1981,7 +1981,11 @@ fn create() -> windows::core::Result<Host> {
                 .filter(|&n| n >= o1.WaveLaneCountMin && n <= o1.WaveLaneCountMax && n.is_power_of_two())
                 .unwrap_or(o1.WaveLaneCountMax);
             tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
+            larp_shader::emit::set_card_max_wave(o1.WaveLaneCountMax);
             larp_shader::emit::set_host_max_wave(max);
+            if larp_shader::emit::hair_wave64_on() {
+                tracing::info!("hair shadow masks: translated for waves of 64 (LARP_HAIR_WAVE64)");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

@@ -95,6 +95,11 @@ fn host_values(hash: &mut blake3::Hasher) {
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+    // And the hair shadow masks made for waves of 64 in a run of 32 (it follows from the
+    // card, not only from LARP_HAIR_WAVE64): nothing when off, so other keys stay.
+    if larp_shader::emit::hair_wave64_on() {
+        hash.update(b"hair-wave64");
+    }
     // And the programs whose heap indices are marked non-uniform: their default list
     // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
     for program in larp_shader::emit::heap_nonuniform_programs() {

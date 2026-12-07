@@ -57,6 +57,7 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_DEFER_DISCARDS",
+    "LARP_HAIR_WAVE64",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_HOST_WAVE",
