@@ -1234,7 +1234,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    #[test]
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
     }
