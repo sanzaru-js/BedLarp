@@ -344,19 +344,26 @@ fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut n = 0;
+    let mut n = [0, 0];
     for &(_, _, heap) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
         if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
-            n += host.unmake_released(&ptrs);
+            let [made, unmade] = host.unmake_released(&ptrs);
+            n[0] += made;
+            n[1] += unmade;
         }
     }
     drop(heaps);
     // (A frame reset lets go of a hundred or so: said for the first few such.)
-    if n >= 16 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        tracing::info!(slots = n, textures = gone.len(), "descriptors: host slots that showed textures the title released made null");
+    if n[0] >= 16 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::info!(
+            slots = n[0],
+            not_counted_made = n[1],
+            textures = gone.len(),
+            "descriptors: host slots that showed textures the title released made null"
+        );
     }
-    n
+    n[0]
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at

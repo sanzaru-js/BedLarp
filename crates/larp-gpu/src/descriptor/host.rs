@@ -1228,11 +1228,11 @@ impl HostHeap {
 
     /// Makes null every title slot that shows one of the resources at `gone` (host copies of textures the
     /// title released, `super::released`): under the lock every making holds, as [`HostHeap::unmake_shown`]
-    /// does; how many.
-    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> u32 {
+    /// does; how many, and how many of them were not counted made.
+    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> [u32; 2] {
         use windows::core::Interface;
         if self.sampler {
-            return 0;
+            return [0, 0];
         }
         let shows = |index: usize| {
             self.kept[index]
@@ -1241,7 +1241,7 @@ impl HostHeap {
                 .as_ref()
                 .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
         };
-        let mut n = 0;
+        let mut n = [0, 0];
         for index in 0..(self.count as usize).min(self.kept.len()) {
             if !shows(index) {
                 continue;
@@ -1251,12 +1251,14 @@ impl HostHeap {
                 continue;
             }
             self.unmake(index as u32);
-            // A slot not counted made keeps what it shows past `unmake`.
+            // A slot not counted made keeps what it shows past `unmake`: a null texture view, as the slot
+            // showed a texture (counted apart, `n[1]`).
             if shows(index) {
                 null_view(self.cpu(index as u32));
                 self.keep(index as u32, None);
+                n[1] += 1;
             }
-            n += 1;
+            n[0] += 1;
         }
         n
     }
