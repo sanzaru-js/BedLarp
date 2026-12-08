@@ -2267,8 +2267,8 @@ fn queue_shown(
     // Under AMD's swap chain ([`proxy_in_order`]) it is taken too, though the pacer goes on
     // presenting: its Present of the frame before, which records that frame's generation from
     // inside AMD's swap chain, has returned before this frame's inputs are given.
-    let in_order = proxy_in_order();
-    let showing = (shows_at_once() || in_order).then(|| held(&SHOWING));
+    let at_once = shows_at_once();
+    let showing = (at_once || proxy_in_order()).then(|| held(&SHOWING));
     let mut presenting = held(&PRESENTING);
     trace("T+", 0);
     note_wait(2, waited.elapsed());
@@ -2589,7 +2589,8 @@ fn queue_shown(
     // picture is presented at once (by the pacer, which alone presents) and
     // nothing else waits for it.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
-        if showing.is_some() && !in_order {
+        // (Where this present shows pictures itself it is in order by itself.)
+        if at_once {
             p.show_now(host, Shown::Kept);
             return true;
         }
