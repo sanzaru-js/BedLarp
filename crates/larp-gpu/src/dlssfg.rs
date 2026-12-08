@@ -1597,9 +1597,7 @@ impl Presenting {
         let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport(size).is_none();
+        let whole = copied_whole([pictures.made_for.0, pictures.made_for.1], size);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, STAMP_SHOW, "layer: frame generation, a picture into the swap chain's buffer", |list| {
@@ -1618,6 +1616,10 @@ impl Presenting {
                 if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
+                }
+                // (Under AMD's swap chain its present callback sees every picture.)
+                if crate::fgdump::on() && !crate::fsrfg::proxy() {
+                    crate::fgdump::shown(&host.device, list, source, if matches!(shown, Shown::Generated(_)) { "gen" } else { "real" });
                 }
                 // Under AMD's swap chain the planes over the picture (the
                 // interface) are drawn by its present callback over every
@@ -2261,7 +2263,12 @@ fn queue_shown(
     let waited = Instant::now();
     // Where the title's present shows pictures itself ([`shows_at_once`]):
     // no picture of the pacer's between them. Taken first, as everywhere.
-    let showing = shows_at_once().then(|| held(&SHOWING));
+    //
+    // Under AMD's swap chain ([`proxy_in_order`]) it is taken too, though the pacer goes on
+    // presenting: its Present of the frame before, which records that frame's generation from
+    // inside AMD's swap chain, has returned before this frame's inputs are given.
+    let in_order = proxy_in_order();
+    let showing = (shows_at_once() || in_order).then(|| held(&SHOWING));
     let mut presenting = held(&PRESENTING);
     trace("T+", 0);
     note_wait(2, waited.elapsed());
@@ -2365,6 +2372,12 @@ fn queue_shown(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // Under AMD's swap chain the generation takes the swap chain's buffer for the frame's
+    // picture and what differs from the colour without the interface for the interface, which it
+    // lays over the generated frame from this frame: so only where the buffer is the picture
+    // copied whole. Drawn stretched or into bars (a window of another shape), every pixel
+    // differed, and each generated frame was this frame over again.
+    let hudless = hudless.filter(|_| !crate::fsrfg::proxy() || copied_whole(size, window));
     // What AMD's generation is given.
     let [right, up, forward, position] = view.axes();
     let fsr_frame = || crate::fsrfg::Frame {
@@ -2432,6 +2445,11 @@ fn queue_shown(
                 // The colour without the interface, read by the evaluation
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
+                    if crate::fgdump::on() {
+                        list.ResourceBarrier(&[transition(hudless, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        crate::fgdump::input(&host.device, list, hudless, "hud");
+                        list.ResourceBarrier(&[transition(hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    }
                     list.ResourceBarrier(&[transition(
                         hudless,
                         D3D12_RESOURCE_STATE_COPY_DEST,
@@ -2571,7 +2589,7 @@ fn queue_shown(
     // picture is presented at once (by the pacer, which alone presents) and
     // nothing else waits for it.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
-        if showing.is_some() {
+        if showing.is_some() && !in_order {
             p.show_now(host, Shown::Kept);
             return true;
         }
@@ -2812,6 +2830,31 @@ fn refresh_hz(swap_chain: &IDXGISwapChain3) -> Option<f64> {
 /// not by its next present. Elsewhere only the pacer presents.
 fn shows_at_once() -> bool {
     presents_held() || fg_async()
+}
+
+/// Whether a picture of size `picture` goes into the swap chain's buffer, of size `window`,
+/// as a copy ([`Presenting::show`]): where not, it is drawn stretched.
+fn copied_whole(picture: [u32; 2], window: [u32; 2]) -> bool {
+    picture == window && !crate::planes::exposure_active() && crate::planes::aspect_viewport(window).is_none()
+}
+
+/// Under AMD's swap chain (`crate::fsrfg::proxy`): whether a frame's inputs are given to
+/// AMD's context only once the Present of the frame before has returned. AMD's swap chain
+/// records a frame's generation from inside that frame's Present, after waiting for the
+/// pictures of the frame before to be composed, which on a busy card takes up to a whole
+/// frame; and the context keeps one frame's inputs, the last given (its colour without
+/// the interface, its motion vectors and depth). The pacer presents, so without this the
+/// title's next present could give the next frame's inputs meanwhile, and the frame was
+/// generated from the next frame's motion and colour: doubled edges on what moves. On
+/// unless `LARP_FG_PROXY_ORDER=0`.
+fn proxy_in_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::fsrfg::proxy()
+        && *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_FG_PROXY_ORDER").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+            tracing::info!(on, "frame generation: under AMD's swap chain a frame's inputs wait for the Present of the frame before (LARP_FG_PROXY_ORDER)");
+            on
+        })
 }
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
