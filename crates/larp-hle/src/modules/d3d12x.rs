@@ -38,6 +38,7 @@ fn host_gpu_failed(what: &str) -> ! {
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+    larp_gpu::pipeline::amd_proven_learned(&dir);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 

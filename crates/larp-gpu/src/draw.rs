@@ -161,6 +161,17 @@ enum QuadN {
     MadeStage,
 }
 
+/// `LARP_MESH_WATCH=<16 hex digits>`: the mesh program whose dispatches' group counts are logged
+/// (`Draws::dispatch_mesh`); diagnosis only.
+fn mesh_watch() -> Option<&'static str> {
+    static WATCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    WATCH
+        .get_or_init(|| {
+            std::env::var("LARP_MESH_WATCH").ok().map(|h| h.trim().to_ascii_lowercase()).filter(|h| h.len() == 16)
+        })
+        .as_deref()
+}
+
 #[cfg(feature = "diagnostics")]
 static QUAD: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
@@ -5159,6 +5170,25 @@ impl State {
         } else {
             x
         };
+        // `LARP_MESH_WATCH=<hash>`: the group counts of the mesh dispatches of that program,
+        // drawn or left out (the first 48 each, then sums every 2,000).
+        if let Some(watched) = mesh_watch()
+            && crate::pipeline::has_shader(self.pipeline as This, watched)
+        {
+            static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+            let n = SEEN[0].fetch_add(1, Ordering::Relaxed);
+            let groups = SEEN[1].fetch_add(u64::from(x), Ordering::Relaxed) + u64::from(x);
+            let most = SEEN[2].fetch_max(u64::from(x), Ordering::Relaxed).max(u64::from(x));
+            if n < 48 {
+                tracing::info!(
+                    groups = x,
+                    pipeline = %crate::pipeline::shader_hashes(self.pipeline as This),
+                    "mesh watch: a dispatch"
+                );
+            } else if n % 2000 == 0 {
+                tracing::info!(dispatches = n + 1, groups, most, "mesh watch: so far");
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)

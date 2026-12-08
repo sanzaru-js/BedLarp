@@ -1869,11 +1869,42 @@ const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 /// `LARP_AMD_SKIPS=proven`: on an AMD card, the two programs left out by default are drawn where
 /// what made them fail is gone: the glass prepass ([`AMD_GLASS_PREPASS`]) always, and the RX 9000
 /// mesh program ([`AMD_MESH_RX9000`]) while pixel heap indices are read as one value for the wave
-/// (`larp_shader::emit::heap_first_lane`, the default on AMD). Unset: both left out as before.
+/// (`larp_shader::emit::heap_first_lane`, the default on AMD), with its pixel programs' killed
+/// lanes leaving at the kill ([`amd_proven_learned`]). Unset: both left out as before.
 /// `LARP_AMD_GLASS_PREPASS` and `LARP_AMD_LEAVE_OUT`, when set, still decide.
 fn amd_skips_proven() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_AMD_SKIPS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("proven")))
+}
+
+/// The pixel programs drawn with [`AMD_MESH_RX9000`] whose killed lanes go on with their quad
+/// (`PS_Textured_Eight` and `PS_FPWeaponRedDotMotionBlurMask`): the form AMD's driver removes
+/// the device at (`larp_shader::emit` `DEFAULT_NO_LIVE_QUADS`, which has the first one's twin
+/// 35dff73759428365, drawn with [`AMD_MESH_ASKED`], since larp-amd issues 476 and 479; that mesh
+/// program is not left out). With the mesh program drawn and these as they were, an RX 9070 XT
+/// fell from 33 to 14 frames a second at the gun shop and lost the device 25 s later
+/// (bench-skipfix-b1.log).
+const AMD_MESH_PIXELS: [u64; 2] = [0xd361_48c3_4da5_3e8c, 0xe800_edaa_546c_f628];
+
+/// With [`amd_skips_proven`]: has [`AMD_MESH_PIXELS`] translated with their killed lanes leaving
+/// at the kill, as the programs the shader cache's learned list names (`dir`'s
+/// `no-live-quads-learned.txt`, which is read here too: the first list set holds). Called before
+/// `shader_cache::use_shader_cache`. The cache keys a learned program by itself, so only these
+/// two translate anew; nothing without the switch.
+pub(crate) fn amd_proven_learned(dir: &std::path::Path) {
+    if !amd_skips_proven() {
+        return;
+    }
+    let mut programs: Vec<u64> = std::fs::read_to_string(dir.join("no-live-quads-learned.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
+        .collect();
+    programs.extend(AMD_MESH_PIXELS);
+    tracing::info!(
+        "LARP_AMD_SKIPS=proven: the pixel programs of mesh program {AMD_MESH_RX9000} leave at the kill (d36148c34da53e8c, e800edaa546cf628)"
+    );
+    larp_shader::emit::set_learned_no_live_quads(programs);
 }
 
 /// Whether the glass prepass is left out on an AMD card: `LARP_AMD_GLASS_PREPASS=1` no, `=0` yes;
@@ -1918,14 +1949,15 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// gun shop; wizardslop #10, the zoom-in at the bachelor party). Left out by
 /// default on an RX 9000 card ([`amd_leave_out`]).
 ///
-/// The cause is not this program (`MSNC_VS_TransformSkin`) but the pixel programs drawn with it
-/// (`PS_Textured_Eight` d36148c34da53e8c, and 35dff73759428365 with [`AMD_MESH_ASKED`]): AMD's
-/// compiler makes a wrong address from a view heap index loaded per lane in their divergent code,
-/// and the card faults at the dispatch that runs them. Those records are from builds that read
-/// such an index as one value on RX 6000 only; with it on (`larp_shader::emit::heap_first_lane`,
-/// every AMD card now) an RX 9070 XT passes the same spot (larp-amd #112, an A/B at the gun
-/// shop), and larpcity draws the program on every card. So `default` leaves it out on an RX 9000
-/// card only while that is off, once [`amd_skips_proven`] is asked for.
+/// The cause is not this program (`MSNC_VS_TransformSkin_eb34a03f`: 93 programs of that name
+/// run; its dispatches here are of one group) but the pixel programs drawn with it
+/// (`PS_Textured_Eight` d36148c34da53e8c, and its twin 35dff73759428365 with
+/// [`AMD_MESH_ASKED`]), in two ways: a view heap index loaded per lane in divergent code
+/// (`larp_shader::emit::heap_first_lane`, on every AMD card now: larp-amd #112 is an A/B of it
+/// on an RX 9070 XT at the gun shop), and killed lanes going on with their quad
+/// ([`AMD_MESH_PIXELS`]). So with [`amd_skips_proven`] `default` leaves it out on an RX 9000
+/// card only while the first is off, and the second is translated away
+/// ([`amd_proven_learned`]).
 const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
 
 /// The other mesh program such records stopped at (larp-amd #68 on an RX 9070 XT,
