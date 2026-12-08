@@ -1,3 +1,54 @@
+# BedLarp
+
+**BedLarp** is a performance build of [larp-amd](https://github.com/iceboerg00/larp-amd) 4.6, tuned for **AMD Radeon RX 9000 / RDNA4** (developed on an RX 9070 XT). It also takes fixes and ideas from [larpcity/larp](https://github.com/larpcity/larp), [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) and [victory-bogdy](https://github.com/ByBogdy/victory-bogdy). Everything is GPL-3.0-or-later, like larp.
+
+**This repository contains no game files, code or assets.** You supply your own. Not affiliated with or endorsed by any game developer or publisher.
+
+*Français plus bas.*
+
+## What BedLarp adds on top of larp-amd 4.6
+
+Most additions are behind a switch, so that the default stays upstream behaviour.
+
+| Area | What | Switch |
+|---|---|---|
+| Shader translator | Raw-buffer address checks dropped when provable (AMD) | `LARP_ADDR_FOLD=1` |
+| Shader translator | Guarded-select narrowing (idea from ReVIctory) | `LARP_SHADER_OPT` bit 128 |
+| Shader translator | RDNA float forms: max/min, legacy, med3, fract | `LARP_RDNA_FLOAT=15` |
+| Shader translator | Native half-float forms (bits 1/2/4 are bit-exact; 8 = host FMA) | `LARP_F16_HOST` (off; experimental) |
+| Shader translator | Hoisting pure work to always-run blocks (never into loops) | `LARP_SHADER_OPT` bit 256 (off) |
+| Frame generation | FSR FG generation on its own compute queue, also with held presents | `LARP_FG_ASYNC=1` |
+| Frame generation | Held presents locked to the display grid | `LARP_FG_SYNC_INTERVAL` = refresh / 60 for a locked 30 fps |
+| GPU | Async compute, fewer empty lists, heap feed coalescing, copy fence early | `LARP_ASYNC_COMPUTE`, `LARP_FEWER_LISTS` |
+| CPU | Fixed-function state dedupe, mimalloc, BCPack AVX2, compile boost (from victory-bogdy) | `LARP_FF_DEDUPE`, `LARP_MIMALLOC`, `LARP_BCPACK_SCALAR=1` (off) |
+| Fixes | Readback seqlock race, ordered sparse unmaps, streaming refusals logged (larpcity #1774, #2378, #631) | — |
+| Tools | GPU time per queue and per pass, card trace, built-in bench (`LARP_BENCH=builtin:cruise`) | `LARP_CARD_TIMES`, `LARP_CARD_PASSES`, `LARP_CARD_TRACE` |
+
+Measured on an RX 9070 XT at 4K with FSR balanced: the shader switches give DXIL −9.7 % and about +6 % fps. `LARP_F16_HOST` and HOIST are off by default: HOIST had a loop bug (fixed) and the f16 gain was not reproduced on every run.
+
+Build: `cargo build --release -p larp`, then use `larp.exe` in place of the one in a larp-amd package.
+
+## Credits
+
+larp (VIctory, Marvisak and contributors), larp-amd (iceboerg00 and contributors), larpcity/larp, ReVIctory, victory-bogdy. Each ported change names its source in its commit.
+
+---
+
+## Français
+
+**BedLarp** est un build de larp-amd 4.6 optimisé pour les cartes **AMD RX 9000 (RDNA4)**. Il ajoute :
+- un meilleur traducteur de shaders ;
+- la génération d'images FSR sur sa propre file ;
+- un verrou 30 fps calé sur l'écran ;
+- des correctifs repris de larpcity, ReVIctory et victory-bogdy.
+
+La plupart des ajouts sont derrière un interrupteur, éteint par défaut. Licence GPL-3.0-or-later. Aucun fichier du jeu ici.
+
+
+---
+
+*The original larp-amd README follows.*
+
 # larp-amd
 
 larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-amd** is a fork of it that runs well on **AMD Radeon** cards (RX 6000, RX 7000, RX 9000), and it works on NVIDIA and Intel too.
