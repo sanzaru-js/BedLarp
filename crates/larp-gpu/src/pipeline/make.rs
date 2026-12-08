@@ -1881,9 +1881,11 @@ fn amd_skips_proven() -> bool {
 /// (`PS_Textured_Eight` and `PS_FPWeaponRedDotMotionBlurMask`): the form AMD's driver removes
 /// the device at (`larp_shader::emit` `DEFAULT_NO_LIVE_QUADS`, which has the first one's twin
 /// 35dff73759428365, drawn with [`AMD_MESH_ASKED`], since larp-amd issues 476 and 479; that mesh
-/// program is not left out). With the mesh program drawn and these as they were, an RX 9070 XT
-/// fell from 33 to 14 frames a second at the gun shop and lost the device 25 s later
-/// (bench-skipfix-b1.log).
+/// program is not left out). Not proven to be what loses the device: of two runs with the mesh
+/// program drawn on an RX 9070 XT, one with these as they were (bench-skipfix-b1, slow, but a
+/// build ran beside it) and one with them leaving at the kill (bench-skipfix-d1, the gun shop at
+/// full speed), both lost the device later at the place the cruise bench hangs at now and then
+/// without them, with none of these programs in the lists in flight.
 const AMD_MESH_PIXELS: [u64; 2] = [0xd361_48c3_4da5_3e8c, 0xe800_edaa_546c_f628];
 
 /// With [`amd_skips_proven`]: has [`AMD_MESH_PIXELS`] translated with their killed lanes leaving
