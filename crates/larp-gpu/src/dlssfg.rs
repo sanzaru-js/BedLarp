@@ -2310,6 +2310,21 @@ fn queue_shown(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
+    // AMD's swap chain generates at its buffers' size, the window's: a picture of another
+    // size (a plane over it larger than it, with no output size asked for) is drawn scaled
+    // into the buffer, and a generation made for the picture's size removed the device
+    // ("invalid call", 2026-12-08 with LARP_RESOLUTION=1920x1080 under a 3840x2160 swap chain).
+    if generator == Generator::Fsr && crate::fsrfg::proxy() && size != window {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                picture = format_args!("{}x{}", size[0], size[1]),
+                window = format_args!("{}x{}", window[0], window[1]),
+                "frame generation: under AMD's swap chain the picture has not the swap chain's size; such frames                  are presented as they are (said once; counted)"
+            );
+        }
+        return aside(p, &STEPPED_ASIDE);
+    }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
