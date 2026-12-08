@@ -1855,10 +1855,69 @@ fn say_drained() {
     }
 }
 
-/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// Breakable-glass alpha prepass pixel shader (`PS_BreakableGlass_AlphaPrepass`), said to crash
+/// AMD's `amdxc64` shader compiler on RX 9060 XT / 9070 XT and left out on every AMD card since
+/// (`LARP_AMD_GLASS_PREPASS=1` kept it).
+///
+/// On an RX 9070 XT with driver 32.0.32029.2010 the compiler takes all its pipelines (the title's
+/// own stages and state, and the quad mask variants; `created::tests::make_listed_pipelines_naming`),
+/// in every form of the translation tried. With `LARP_AMD_SKIPS=proven` ([`amd_skips_proven`]) it
+/// is drawn unless `LARP_AMD_GLASS_PREPASS=0`; a crash of the compiler is caught by the guard
+/// (`super::guard`), which leaves that pipeline out by itself.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// `LARP_AMD_SKIPS=proven`: on an AMD card, the two programs left out by default are drawn where
+/// what made them fail is gone: the glass prepass ([`AMD_GLASS_PREPASS`]) always, and the RX 9000
+/// mesh program ([`AMD_MESH_RX9000`]) while pixel heap indices are read as one value for the wave
+/// (`larp_shader::emit::heap_first_lane`, the default on AMD), with its pixel programs' killed
+/// lanes leaving at the kill ([`amd_proven_learned`]). Unset: both left out as before.
+/// `LARP_AMD_GLASS_PREPASS` and `LARP_AMD_LEAVE_OUT`, when set, still decide.
+fn amd_skips_proven() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_AMD_SKIPS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("proven")))
+}
+
+/// The pixel programs drawn with [`AMD_MESH_RX9000`] whose killed lanes go on with their quad
+/// (`PS_Textured_Eight` and `PS_FPWeaponRedDotMotionBlurMask`): the form AMD's driver removes
+/// the device at (`larp_shader::emit` `DEFAULT_NO_LIVE_QUADS`, which has the first one's twin
+/// 35dff73759428365, drawn with [`AMD_MESH_ASKED`], since larp-amd issues 476 and 479; that mesh
+/// program is not left out). Not proven to be what loses the device: of two runs with the mesh
+/// program drawn on an RX 9070 XT, one with these as they were (bench-skipfix-b1, slow, but a
+/// build ran beside it) and one with them leaving at the kill (bench-skipfix-d1, the gun shop at
+/// full speed), both lost the device later at the place the cruise bench hangs at now and then
+/// without them, with none of these programs in the lists in flight.
+const AMD_MESH_PIXELS: [u64; 2] = [0xd361_48c3_4da5_3e8c, 0xe800_edaa_546c_f628];
+
+/// With [`amd_skips_proven`]: has [`AMD_MESH_PIXELS`] translated with their killed lanes leaving
+/// at the kill, as the programs the shader cache's learned list names (`dir`'s
+/// `no-live-quads-learned.txt`, which is read here too: the first list set holds). Called before
+/// `shader_cache::use_shader_cache`. The cache keys a learned program by itself, so only these
+/// two translate anew; nothing without the switch.
+pub(crate) fn amd_proven_learned(dir: &std::path::Path) {
+    if !amd_skips_proven() {
+        return;
+    }
+    let mut programs: Vec<u64> = std::fs::read_to_string(dir.join("no-live-quads-learned.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
+        .collect();
+    programs.extend(AMD_MESH_PIXELS);
+    tracing::info!(
+        "LARP_AMD_SKIPS=proven: the pixel programs of mesh program {AMD_MESH_RX9000} leave at the kill (d36148c34da53e8c, e800edaa546cf628)"
+    );
+    larp_shader::emit::set_learned_no_live_quads(programs);
+}
+
+/// Whether the glass prepass is left out on an AMD card: `LARP_AMD_GLASS_PREPASS=1` no, `=0` yes;
+/// unset, yes unless [`amd_skips_proven`].
+fn amd_glass_skipped(value: Option<&str>, proven: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => !proven,
+    }
+}
 
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
@@ -1874,8 +1933,10 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    if !*SKIP.get_or_init(|| {
+        amd_glass_skipped(std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref(), amd_skips_proven())
+    }) {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -1889,6 +1950,16 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// [`AMD_MESH_ASKED`] (larp-amd #65 on an RX 9060 XT, play logs 18 and 20 at the
 /// gun shop; wizardslop #10, the zoom-in at the bachelor party). Left out by
 /// default on an RX 9000 card ([`amd_leave_out`]).
+///
+/// The cause is not this program (`MSNC_VS_TransformSkin_eb34a03f`: 93 programs of that name
+/// run; its dispatches here are of one group) but the pixel programs drawn with it
+/// (`PS_Textured_Eight` d36148c34da53e8c, and its twin 35dff73759428365 with
+/// [`AMD_MESH_ASKED`]), in two ways: a view heap index loaded per lane in divergent code
+/// (`larp_shader::emit::heap_first_lane`, on every AMD card now: larp-amd #112 is an A/B of it
+/// on an RX 9070 XT at the gun shop), and killed lanes going on with their quad
+/// ([`AMD_MESH_PIXELS`]). So with [`amd_skips_proven`] `default` leaves it out on an RX 9000
+/// card only while the first is off, and the second is translated away
+/// ([`amd_proven_learned`]).
 const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
 
 /// The other mesh program such records stopped at (larp-amd #68 on an RX 9070 XT,
@@ -1907,6 +1978,12 @@ fn amd_rx9000(device_id: u32) -> bool {
 /// program on any AMD card, an RX 7000 too) and 16-digit hashes, as
 /// `default,4cc64e0e379e2541`. A list without `default` replaces it.
 fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    amd_leave_out_list_with(value, rx9000, false)
+}
+
+/// [`amd_leave_out_list`]; with `cause_gone` (the pixel programs' fault is translated away and
+/// [`amd_skips_proven`] is on), `default` leaves nothing out on an RX 9000 card either.
+fn amd_leave_out_list_with(value: Option<&str>, rx9000: bool, cause_gone: bool) -> Vec<String> {
     let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
     if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
         return Vec::new();
@@ -1914,7 +1991,7 @@ fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
     let mut list = Vec::new();
     for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
         let add = match token.as_str() {
-            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" if rx9000 && !cause_gone => AMD_MESH_RX9000.to_owned(),
             "default" => continue,
             "on" | "1" => AMD_MESH_RX9000.to_owned(),
             h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
@@ -1934,7 +2011,12 @@ fn amd_leave_out() -> &'static [String] {
         let ids = crate::host::host().and_then(|h| h.adapter_ids());
         match ids {
             Some((0x1002, device)) => {
-                amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device))
+                let cause_gone = amd_skips_proven() && larp_shader::emit::heap_first_lane();
+                amd_leave_out_list_with(
+                    std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(),
+                    amd_rx9000(device),
+                    cause_gone,
+                )
             }
             _ => Vec::new(),
         }
@@ -1966,8 +2048,9 @@ fn say_left_out() {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
             }
         }
-        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        let glass_skipped =
+            amd_glass_skipped(std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref(), amd_skips_proven());
+        if crate::host::host().is_some_and(|h| h.is_amd()) && glass_skipped {
             out.push(format!(
                 "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass crash workaround, LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
@@ -2048,6 +2131,25 @@ mod tests {
         assert_eq!(other(Some("on,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
         // Duplicates once; words and short hashes not understood are passed over.
         assert_eq!(rx9000(Some("default,on,06a8af4c912176a2,xyz,1234")), vec![AMD_MESH_RX9000]);
+    }
+
+    #[test]
+    fn amd_skips_proven_draws_both_programs_unless_told() {
+        // Unset: as before, whatever the switch for the glass says.
+        assert!(amd_glass_skipped(None, false));
+        assert!(!amd_glass_skipped(Some("1"), false));
+        assert!(amd_glass_skipped(Some("0"), false));
+        // Proven: drawn unless LARP_AMD_GLASS_PREPASS=0.
+        assert!(!amd_glass_skipped(None, true));
+        assert!(!amd_glass_skipped(Some(" 1 "), true));
+        assert!(amd_glass_skipped(Some("0"), true));
+        // The mesh program: `default` leaves nothing out once the cause is gone; a name still does.
+        assert!(amd_leave_out_list_with(None, true, true).is_empty());
+        assert!(amd_leave_out_list_with(Some("default"), true, true).is_empty());
+        assert_eq!(amd_leave_out_list_with(None, true, false), vec![AMD_MESH_RX9000]);
+        assert_eq!(amd_leave_out_list_with(Some("on"), true, true), vec![AMD_MESH_RX9000]);
+        assert_eq!(amd_leave_out_list_with(Some("06a8af4c912176a2"), true, true), vec![AMD_MESH_RX9000]);
+        assert_eq!(amd_leave_out_list_with(Some("default,4cc64e0e379e2541"), true, true), vec![AMD_MESH_ASKED]);
     }
 
     #[test]
