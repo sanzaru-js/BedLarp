@@ -281,6 +281,14 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::info!("hook: range allocator's slot_ensure at title+{:#x} runs under its lock", f.rva),
         Err(e) => tracing::warn!("hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; its race can hang the title", f.rva),
     }
+    // The free-node check rejects the -1 link and every index from the lower
+    // head up (larpcity 7c24b49, from VIctory pull request 466).
+    let p = r.is_free_node_head;
+    // SAFETY: as above; `patch` compares the bytes it replaces with as many.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: range allocator's free-node check at title+{:#x} rejects the -1 link", p.rva),
+        Err(e) => tracing::warn!("hook: range allocator's free-node check at title+{:#x} not patched: {e}; a -1 link can crash the title", p.rva),
+    }
 }
 
 pub fn capacities(blake3_hex: &str, base: usize) {

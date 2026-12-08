@@ -363,6 +363,14 @@ pub struct RangeAllocator {
     pub lock: usize,
     pub lock_fn: usize,
     pub unlock_fn: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` made `jbe`: the two
+    /// list heads are the array's last two nodes (capacity-2, capacity-1), so
+    /// "from the lower head up" is the out-of-range half, the -1 link
+    /// included, and every legal node index means what it did. Without it
+    /// `is_free_node(-1)` is true and the merge scales -1 by the node's 20
+    /// bytes into a write far outside the array (larpcity issue 395's crash;
+    /// from larpcity 7c24b49, itself from VIctory pull request 466).
+    pub is_free_node_head: Load,
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -1729,6 +1737,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock: 0x76B_8E70,
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short -> jbe short.
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
