@@ -18,9 +18,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 
-const RUN: u32 = 8;
-const EVERY: Duration = Duration::from_secs(8);
-const MOST_RUNS: u32 = 12;
+/// Pictures a run, seconds between runs' starts and the most runs:
+/// `LARP_FG_DUMP_RUN` (8), `LARP_FG_DUMP_EVERY` (8), `LARP_FG_DUMP_RUNS` (12).
+fn knobs() -> (u32, Duration, u32) {
+    static KNOBS: OnceLock<(u32, Duration, u32)> = OnceLock::new();
+    *KNOBS.get_or_init(|| {
+        let of = |name: &str, default: f64| std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0).unwrap_or(default);
+        (of("LARP_FG_DUMP_RUN", 8.0) as u32, Duration::from_secs_f64(of("LARP_FG_DUMP_EVERY", 8.0)), of("LARP_FG_DUMP_RUNS", 12.0) as u32)
+    })
+}
 
 fn folder() -> Option<&'static PathBuf> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -74,13 +80,14 @@ fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, texture: &ID3
     let Some(folder) = folder() else { return };
     let now = Instant::now();
     let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let s = held.get_or_insert_with(|| State { n: 0, left: 0, runs: 0, next: now + EVERY, read: Vec::new() });
+    let (run, every, most_runs) = knobs();
+    let s = held.get_or_insert_with(|| State { n: 0, left: 0, runs: 0, next: now + every, read: Vec::new() });
     if picture {
         s.n += 1;
-        if s.left == 0 && now >= s.next && s.runs < MOST_RUNS {
-            s.left = RUN;
+        if s.left == 0 && now >= s.next && s.runs < most_runs {
+            s.left = run;
             s.runs += 1;
-            s.next = now + EVERY;
+            s.next = now + every;
         }
     }
     if s.left != 0 {
