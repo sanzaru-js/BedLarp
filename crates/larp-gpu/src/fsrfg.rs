@@ -296,11 +296,16 @@ pub(crate) fn wrap(
     let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else { return Err(Some(swap_chain)) };
     drop(swap_chain);
     let offered = ffx::versions(ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
-    let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
+    // Unless it names one itself, the swap chain is of the line asked of the frame generation
+    // (`LARP_FSR_FG_VERSION=4.0`: the 4.0 swap chain with the 4.0 generation): the pair AMD ships.
+    let named = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"));
+    let wanted = named("LARP_FSR_SWAPCHAIN_VERSION").or_else(|| named("LARP_FSR_FG_VERSION"));
     let pick = match &wanted {
         Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
         // 3.1 unless asked: on an RX 9070 XT the 4.0 swap chain took the card down as its frame
-        // generation context was made (a player's log, 4.5); 3.1.7 is the one tested.
+        // generation context was made (a player's log, 4.5); 3.1.7 is the one tested. (That log
+        // was from before a frame's inputs waited for the Present of the frame before,
+        // `crate::dlssfg`: 4.0 asks for that order. With it 4.0.0 and 4.0.2 ran on an RX 9070 XT.)
         None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
     tracing::info!(
