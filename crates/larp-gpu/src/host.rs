@@ -14036,7 +14036,10 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // The output size asked for (`LARP_RESOLUTION`, the settings), whatever the planes' sizes
+        // (a 1080p scene carries a 4K interface plane, drawn into it scaled); without one, the
+        // largest plane's.
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
