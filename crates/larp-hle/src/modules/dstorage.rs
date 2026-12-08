@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -158,7 +158,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { file, id, name: name.into_boxed_str() },
+    );
     put(out, file)
 }
 
@@ -287,6 +290,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The path the title opened it with, for the log.
+    name: Box<str>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -399,6 +404,20 @@ struct Lane {
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// The stall watch's times (`crate::stallwatch`; empty while it is off).
+    watch: LaneWatch,
+}
+
+/// When a queue's commands were enqueued, submitted and started, kept only
+/// while the stall watch is on ([`stall_report`]).
+#[derive(Default)]
+struct LaneWatch {
+    /// When the oldest command not yet submitted was enqueued (0: none).
+    unsubmitted_since: u64,
+    /// Submissions: the first sequence number of each and when.
+    submits: VecDeque<(u64, u64)>,
+    /// Reads running: sequence number, when started, the request.
+    running: Vec<(u64, u64, Request)>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -420,10 +439,22 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Whether the scheduler was ever asked for (the stall watch does not start
+/// it).
+static SCHEDULER_USED: AtomicBool = AtomicBool::new(false);
+/// Requests that failed, and those among them that named their destination
+/// by physical pages.
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static FAILED_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Status entries dropped still pending by a queue's close: the title's
+/// poll of one never ends.
+static DROPPED_PENDING: AtomicU64 = AtomicU64::new(0);
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+    SCHEDULER_USED.store(true, Ordering::Relaxed);
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
@@ -548,6 +579,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        if let Err(hr) = &result {
+            failed(&job, *hr);
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -577,6 +611,10 @@ impl Lanes {
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
+        let started = crate::stallwatch::stamp();
+        if started != 0 {
+            lane.watch.running.push((seq, started, request));
+        }
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -597,6 +635,9 @@ impl Lanes {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if !lane.watch.running.is_empty() {
+                lane.watch.running.retain(|r| r.0 != job.seq);
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -626,6 +667,11 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let submitted = crate::stallwatch::stamp();
+        if submitted != 0 && !lane.unsubmitted.is_empty() {
+            lane.watch.submits.push_back((self.next_seq, submitted));
+        }
+        lane.watch.unsubmitted_since = 0;
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -654,6 +700,7 @@ impl Lane {
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+            watch: LaneWatch::default(),
         }
     }
 
@@ -718,6 +765,24 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    // Status entries dropped here stay pending for good: the title polls
+    // one of them forever if it still does.
+    let pending = lane.statuses.len()
+        + lane.unsubmitted.iter().filter(|c| matches!(c, Command::Status(_))).count();
+    let unrun = lane.reads.len() + lane.unsubmitted.len() - (pending - lane.statuses.len());
+    if pending > 0 {
+        let n = DROPPED_PENDING.fetch_add(pending as u64, Ordering::Relaxed) + pending as u64;
+        if crate::stallwatch::enabled() {
+            tracing::warn!(
+                queue = id,
+                pending,
+                unrun_reads = unrun,
+                running = lane.running.len(),
+                so_far = n,
+                "stall watch: a storage queue is closed with status entries still pending; they never complete"
+            );
+        }
+    }
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
             destinations.remove(r.address_destination());
@@ -822,6 +887,9 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    /// When the title enqueued it (`crate::stallwatch::stamp`: 0 while the
+    /// stall watch is off).
+    enqueued: u64,
 }
 
 impl Drop for Status {
@@ -865,6 +933,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            enqueued: crate::stallwatch::stamp(),
         }),
     );
 }
@@ -930,6 +999,9 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if lane.unsubmitted.is_empty() {
+        lane.watch.unsubmitted_since = crate::stallwatch::stamp();
+    }
     lane.unsubmitted.push(command);
 }
 
@@ -1309,6 +1381,170 @@ fn into_destination(
     done.map(drop)
 }
 
+/// A request for the log: its source (the file's path, or memory), where
+/// in it, and its sizes.
+fn describe(request: &Request) -> String {
+    let source = if request.options & MEMORY_SOURCE != 0 {
+        format!("memory {:#x}", request.source as usize)
+    } else if request.source.is_null() {
+        "no file".into()
+    } else {
+        // SAFETY: a file object we created; the title keeps it open until
+        // the request completes (as `read_from` takes it).
+        let name = &unsafe { &*request.source.cast::<Instance<File>>() }.state.name;
+        format!("file {name}")
+    };
+    format!(
+        "{source} offset={} source_size={} destination={:#x} destination_size={} options={:#x}",
+        request.offset, request.source_size, request.destination as usize, request.destination_size, request.options
+    )
+}
+
+/// Counts a failed request, and with the stall watch on says each one (the
+/// first 32, then at powers of two): some fail with nothing said (a
+/// destination that is no memory to write, a page destination after the
+/// first), and the title reads no request's result, only that its status
+/// entry is complete.
+fn failed(job: &Job, hr: HRESULT) {
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if job.request.options & PAGE_DESTINATION != 0 {
+        FAILED_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+    if crate::stallwatch::enabled() && (n <= 32 || n.is_power_of_two()) {
+        tracing::warn!(
+            n,
+            queue = job.lane,
+            hr = format_args!("{:#010x}", hr as u32),
+            "stall watch: a storage request failed: {}",
+            describe(&job.request)
+        );
+    }
+}
+
+/// The stall watch's look at the storage queues (`crate::stallwatch`): the
+/// reads queued or running and the status entries pending for `after` ms
+/// or more, and the commands enqueued that long ago and never submitted.
+pub(crate) fn stall_report(now: u64, after: u64, period: u64, lines: &mut Vec<String>) {
+    use crate::stallwatch::{due, secs};
+    /// Reads said per queue and look; the rest are counted.
+    const SAID: usize = 6;
+    if !SCHEDULER_USED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let before = lines.len();
+    let mut lanes = scheduler.lock();
+    let (staged, staging, starved) = (lanes.staged, lanes.staging, lanes.starved);
+    let (mut queued, mut running) = (0, 0);
+    let mut ids: Vec<u64> = lanes.lanes.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let Some(lane) = lanes.lanes.get_mut(&id) else {
+            continue;
+        };
+        queued += lane.reads.len();
+        running += lane.running.len();
+        // The submissions older than everything the queue still holds go.
+        let oldest = lane
+            .reads
+            .front()
+            .map(|r| r.0)
+            .into_iter()
+            .chain(lane.running.first_key_value().map(|r| *r.0))
+            .chain(lane.statuses.front().map(|s| s.0))
+            .min();
+        match oldest {
+            None => lane.watch.submits.clear(),
+            Some(oldest) => {
+                while lane.watch.submits.get(1).is_some_and(|s| s.0 <= oldest) {
+                    lane.watch.submits.pop_front();
+                }
+            }
+        }
+        let lane = &*lane;
+        let submitted = |seq: u64| lane.watch.submits.iter().rev().find(|s| s.0 <= seq).map(|s| s.1);
+        let since = lane.watch.unsubmitted_since;
+        if since != 0 && !lane.unsubmitted.is_empty() && due(now.saturating_sub(since), after, period) {
+            let statuses = lane.unsubmitted.iter().filter(|c| matches!(c, Command::Status(_))).count();
+            lines.push(format!(
+                "storage queue {id}: {} commands ({statuses} status entries) enqueued {} ago and not submitted by the title",
+                lane.unsubmitted.len(),
+                secs(now.saturating_sub(since)),
+            ));
+        }
+        let mut more = 0;
+        let mut said = 0;
+        for &(seq, started, ref request) in &lane.watch.running {
+            let age = now.saturating_sub(started);
+            if !due(age, after, period) {
+                continue;
+            }
+            if said == SAID {
+                more += 1;
+                continue;
+            }
+            said += 1;
+            lines.push(format!("storage queue {id}: read {seq} running for {}: {}", secs(age), describe(request)));
+        }
+        for (seq, request, _, _) in &lane.reads {
+            let Some(at) = submitted(*seq) else {
+                continue;
+            };
+            let age = now.saturating_sub(at);
+            if !due(age, after, period) {
+                continue;
+            }
+            if said == SAID {
+                more += 1;
+                continue;
+            }
+            said += 1;
+            lines.push(format!(
+                "storage queue {id}: read {seq} submitted {} ago and not started: {}",
+                secs(age),
+                describe(request)
+            ));
+        }
+        if more > 0 {
+            lines.push(format!("storage queue {id}: and {more} more reads as old"));
+        }
+        for (seq, status) in &lane.statuses {
+            if status.enqueued == 0 {
+                continue;
+            }
+            let age = now.saturating_sub(status.enqueued);
+            if !due(age, after, period) {
+                continue;
+            }
+            lines.push(format!(
+                "storage queue {id}: status entry {} of array {:#x} pending for {}: before it {} reads not started and {} running (the queue holds {} not started, {} running)",
+                status.index,
+                status.array as usize,
+                secs(age),
+                lane.reads.iter().filter(|r| r.0 < *seq).count(),
+                lane.running.keys().filter(|&&r| r < *seq).count(),
+                lane.reads.len(),
+                lane.running.len(),
+            ));
+        }
+    }
+    drop(lanes);
+    if lines.len() > before {
+        lines.push(format!(
+            "storage: {queued} reads not started and {running} running over all queues; staging {} of {} KiB held{}; \
+             {} requests failed so far ({} with page destinations), {} status entries dropped pending by closed queues",
+            staged >> 10,
+            staging >> 10,
+            if starved { ", a start waits for room" } else { "" },
+            FAILED.load(Ordering::Relaxed),
+            FAILED_PAGES.load(Ordering::Relaxed),
+            DROPPED_PENDING.load(Ordering::Relaxed),
+        ));
+    }
+}
+
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 /// Spare slots follow, as on the factory: a method a newer interface adds
@@ -1362,6 +1598,35 @@ mod queue_tests {
         let mut raw = std::ptr::null_mut();
         assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
         raw.cast()
+    }
+
+    /// A status entry a closed queue drops stays pending for good (the
+    /// title's poll of it never ends): it is counted for the stall watch.
+    #[test]
+    fn closing_a_queue_counts_the_status_entries_it_leaves_pending() {
+        let queue = queue_for_test();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
+        let array: Array = raw.cast();
+        enqueue_status(queue, array, 0);
+        let before = DROPPED_PENDING.load(Ordering::Relaxed);
+        close(queue);
+        assert!(DROPPED_PENDING.load(Ordering::Relaxed) > before);
+        assert_eq!(status_result(array, 0), E_PENDING);
+        release(queue);
+        release(array);
+    }
+
+    #[test]
+    fn a_request_is_described_by_its_source_and_sizes() {
+        let source = [0u8; 4];
+        let request = Request {
+            options: MEMORY_SOURCE, destination: 0x2000 as *mut c_void, _page_offset: 0, destination_size: 64,
+            source: source.as_ptr().cast(), offset: 7, source_size: 4, intermediate_size: 0, tag: 0, name: std::ptr::null(),
+        };
+        let text = describe(&request);
+        assert!(text.starts_with("memory 0x"), "{text}");
+        assert!(text.contains("offset=7 source_size=4 destination=0x2000 destination_size=64 options=0x400000"), "{text}");
     }
 
     #[test]

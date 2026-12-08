@@ -38,6 +38,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+mod stallwatch;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

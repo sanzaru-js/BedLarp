@@ -650,6 +650,17 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    /// The stall watch's last look (`crate::stallwatch`).
+    watch: VoiceWatch,
+}
+
+/// What a voice had produced and the title had taken when the stall watch
+/// last saw either move, and when that was (0: not looked at yet).
+#[derive(Default)]
+struct VoiceWatch {
+    produced: usize,
+    taken: usize,
+    since: u64,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -843,6 +854,7 @@ impl Xma {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
         *voice = Some(Voice {
+            watch: VoiceWatch::default(),
             decoder,
             pcm: VecDeque::new(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
@@ -1169,6 +1181,83 @@ fn voice_log(xma: &Xma) {
             ended = voice.ended,
             "XMA voice position"
         );
+    }
+}
+
+/// The stall watch's look at the XMA voices (`crate::stallwatch`): the
+/// enabled voices whose decoded and taken samples have both stood still
+/// for `after` ms or more, with the context's words that say why. A voice
+/// whose input ran out and whose ring the title emptied waits for the
+/// title to disable or refill it; one with input left and room in its ring
+/// that does not move is ours not decoding; one with a full ring is the
+/// title not taking.
+pub(crate) fn stall_report(now: u64, after: u64, period: u64, lines: &mut Vec<String>) {
+    use crate::stallwatch::{due, secs};
+    /// Voices said per look; the rest are counted.
+    const SAID: usize = 10;
+    let xma = xma();
+    let (mut said, mut more) = (0, 0);
+    for (index, slot) in xma.slots.iter().enumerate() {
+        let Some(context) = xma.context(index as u32) else {
+            continue;
+        };
+        let mut voice = lock(&slot.voice);
+        let Some(voice) = voice.as_mut() else {
+            continue;
+        };
+        let (taken, words) = {
+            let ring = lock(&slot.ring);
+            (*ring, context.snapshot(&ring))
+        };
+        let watch = &mut voice.watch;
+        if watch.since == 0 || watch.produced != voice.trace.produced || watch.taken != taken.blocks {
+            *watch = VoiceWatch { produced: voice.trace.produced, taken: taken.blocks, since: now };
+            continue;
+        }
+        let age = now.saturating_sub(watch.since);
+        if !due(age, after, period) {
+            continue;
+        }
+        if said == SAID {
+            more += 1;
+            continue;
+        }
+        said += 1;
+        let channels = words.channels();
+        let taken_samples = taken.blocks * SAMPLES_PER_BLOCK / channels;
+        let writable = words.field(1, 31, 1);
+        let valid = words.field(0, 20, 2);
+        let state = match (voice.ended, valid, writable) {
+            (true, 0, _) if taken_samples >= voice.trace.produced => {
+                "its input ran out and the title took all of it: the title neither refills nor disables it"
+            }
+            (true, 0, _) => "its input ran out and the title does not take what is left",
+            (_, _, 0) => "its ring is full: the title does not take",
+            _ => "it has input and room and does not move: the decoder is not producing",
+        };
+        lines.push(format!(
+            "XMA voice {index} stands still for {} ({state}): enabled {} ms ago, produced {} samples, taken {}, \
+             input ended {:?} ms, valid inputs {valid:#b}, current input {}, writable {writable}, write block {}, \
+             read block {}, ring {} blocks, read bit {} of {}/{}, loops {}, error {:#x}, pcm waiting {}",
+            secs(age),
+            voice.trace.since.elapsed().as_millis(),
+            voice.trace.produced,
+            taken_samples,
+            voice.trace.ended_ms,
+            words.field(4, 31, 1),
+            words.field(0, 27, 5),
+            words.field(9, 0, 5),
+            words.field(0, 22, 5),
+            words.field(2, 0, 26),
+            words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
+            words.field(1, 0, 12) * xma::PACKET_BYTES as u32 * 8,
+            words.field(0, 12, 8),
+            words.field(2, 26, 6),
+            voice.pcm.len(),
+        ));
+    }
+    if more > 0 {
+        lines.push(format!("and {more} more XMA voices standing still"));
     }
 }
 
@@ -1778,6 +1867,7 @@ mod tests {
 
     fn queued_voice(blocks: usize) -> Voice {
         Voice {
+            watch: VoiceWatch::default(),
             decoder: None,
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             skip: 0,
@@ -2127,6 +2217,7 @@ mod tests {
         context.set(5, input_apu);
         context.set(8, overlap_apu);
         let mut voice = Voice {
+            watch: VoiceWatch::default(),
             decoder: None,
             pcm: VecDeque::new(),
             skip: 0,
@@ -2284,6 +2375,7 @@ mod tests {
         context.set(4, second);
         context.set(5, input_apu);
         let mut voice = Voice {
+            watch: VoiceWatch::default(),
             decoder: None,
             pcm: VecDeque::new(),
             skip: 0,

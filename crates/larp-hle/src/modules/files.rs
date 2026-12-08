@@ -263,7 +263,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -271,7 +271,35 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    note_opened(handle, || wide_text(path));
+    handle
+}
+
+/// The stall watch's note of the path a handle was opened with
+/// (`crate::stallwatch`; one atomic load while it is off). The host's last
+/// error is the title's to read, and is kept.
+fn note_opened(handle: Handle, path: impl FnOnce() -> String) {
+    if !crate::stallwatch::enabled() {
+        return;
+    }
+    // SAFETY: plain calls.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    crate::stallwatch::note_file(handle as usize, path);
+    // SAFETY: as above.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+}
+
+/// A NUL-terminated wide path of the title's as text.
+fn wide_text(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
 }
 
 pub extern "system" fn CreateFileA(
@@ -283,7 +311,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    let handle = match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -306,7 +334,15 @@ pub extern "system" fn CreateFileA(
                 template,
             )
         }
-    }
+    };
+    note_opened(handle, || {
+        if path.is_null() {
+            return String::new();
+        }
+        // SAFETY: the title passes a NUL-terminated path.
+        unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned()
+    });
+    handle
 }
 
 /// Used by Bink.
@@ -318,13 +354,15 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    note_opened(handle, || wide_text(path));
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -531,10 +569,16 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, SetLastError};
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
+    // The stall watch's note of a read under way (`crate::stallwatch`).
+    let watched = if crate::stallwatch::enabled() {
+        crate::stallwatch::enter(crate::stallwatch::Kind::ReadFile, file as usize, u64::from(len), 0)
+    } else {
+        None
+    };
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
@@ -561,6 +605,28 @@ pub extern "system" fn ReadFile(
                 len,
                 buffer = format_args!("{:#x}", buffer as usize),
                 "ReadFile: an overlapped read into title memory completes later; its consumers are told before its bytes are in"
+            );
+        }
+    }
+    if let Some(watched) = watched {
+        watched.leave(false, error);
+    }
+    // A read that failed: the title's synchronous reads (title+0x313fc0)
+    // retry a failed read forever, with nothing said, so a read that can
+    // never succeed is a thread of the title's streaming stopped for good
+    // while its frames go on. Said with their count, at each power of two.
+    if done == 0 && error != ERROR_IO_PENDING && error != ERROR_HANDLE_EOF {
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                error,
+                file = format_args!("{:#x}", file as usize),
+                path = crate::stallwatch::file_name(file as usize),
+                len,
+                buffer = format_args!("{:#x}", buffer as usize),
+                "ReadFile: a read of the title's failed (it may retry it forever)"
             );
         }
     }
