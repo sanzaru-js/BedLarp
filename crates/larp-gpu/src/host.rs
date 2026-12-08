@@ -197,6 +197,21 @@ static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
+/// Whether overlapping copy runs of one submission go on one copy-queue list
+/// with a global enhanced barrier between them (the default), or as one
+/// submission a run as before the batching (`LARP_COPY_BARRIER=0`). A report
+/// on the same card and driver (RX 9070, 32.0.32029.2010) names the global
+/// barrier on the copy queue as a cause of DEVICE_HUNG; the switch is here to
+/// measure that, the default has not changed.
+fn copy_global_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(std::env::var("LARP_COPY_BARRIER").as_deref(), Ok("0" | "off"));
+        tracing::info!(on, "copy queue: global barrier between overlapping runs (LARP_COPY_BARRIER)");
+        on
+    })
+}
+
 static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
@@ -7208,7 +7223,22 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if count > 1 {
+            // How often a submission's copies overlap (skip-fix diagnosis of
+            // the hang seen in builtin:cruise): the first 40, then each 500th.
+            static OVERLAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = OVERLAPS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 40 || n % 500 == 0 {
+                tracing::info!(
+                    n,
+                    runs = count,
+                    copies = copies.len(),
+                    one_list_with_global_barriers = opt && copy_global_barrier(),
+                    "copy queue: copies that overlap, sent as ordered runs"
+                );
+            }
+        }
+        if opt && count > 1 && copy_global_barrier() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
