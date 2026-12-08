@@ -1360,8 +1360,24 @@ impl Module {
                         }
                     }
                 });
+                // A heap handle without the non-uniform mark, of an index that is no
+                // constant, also leaves no loop it is in: in a loop that takes the lanes
+                // of one index at a time (a waterfall) each turn's lanes agree on the
+                // index, and all the lanes above the loop do not; the driver may make an
+                // unmarked handle from one lane's index. After ReVIctory 0a66c95
+                // (victory-dxil `bitcode/opt.rs`, zeex64, GPL-3.0).
+                let stays_in_loops = matches!(
+                    &self.insts[i as usize].op,
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            && !matches!(args.get(1), Some(V::Const(_)))
+                            && args.get(3).is_none_or(|&n| self.int_k(n) != Some((1, 1)))
+                );
                 // (down from there to the first block in no loop this one is out of)
-                while low != b && !loops[low].iter().all(|h| loops[b].contains(h)) {
+                while low != b
+                    && (!loops[low].iter().all(|h| loops[b].contains(h))
+                        || (stays_in_loops && !loops[b].iter().all(|h| loops[low].contains(h))))
+                {
                     let mut d = b;
                     while idom[d] != low {
                         d = idom[d];
@@ -2405,6 +2421,41 @@ mod tests {
         let has = |blk: usize, op: Bin| m.blocks[blk].body.iter().any(|&k| matches!(m.insts[k as usize].op, Op::Bin(o, ..) if o == op));
         assert!(has(after, Bin::Mul) && !has(head, Bin::Mul));
         assert!(has(b, Bin::Xor) && !has(after, Bin::Xor));
+    }
+
+    /// [`HOIST`]: a heap handle without the non-uniform mark, of an index
+    /// that is no constant, stays in its loop; arithmetic beside it and a
+    /// handle of a constant index go above the loop.
+    #[test]
+    fn an_unmarked_heap_handle_stays_in_its_loop() {
+        let Made { mut m, b, x, keep, .. } = made();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let handle_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let _ = m.ptr(handle_ty);
+        let handle = m.function("dx.op.createHandleFromHeap", handle_ty, Some(Attr::ReadNone), false);
+        let (one, code, seven, no) = (m.i32(1), m.i32(218), m.i32(7), m.bool(false));
+        let (turn, after) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(turn));
+        let i = m.phi(turn, i32t);
+        let of_index = m.call(turn, handle, vec![code, x, no, no]);
+        let of_constant = m.call(turn, handle, vec![code, seven, no, no]);
+        let sum = m.bin(turn, Bin::Xor, x, one);
+        for v in [of_index, of_constant, sum] {
+            m.call(turn, keep, vec![v]);
+        }
+        let next = m.bin(turn, Bin::Add, i, one);
+        let c = m.cmp(turn, pred::IULT, next, x);
+        m.terminate(turn, Term::CondBr(c, turn, after));
+        let zero = m.i32(0);
+        m.set_phi(i, vec![(zero, b), (next, turn)]);
+        m.terminate(after, Term::Ret);
+        m.optimise(ALL | HOIST);
+        let V::Inst(of_index) = of_index else { unreachable!() };
+        let V::Inst(of_constant) = of_constant else { unreachable!() };
+        assert!(m.blocks[turn].body.contains(&of_index));
+        assert!(m.blocks[b].body.contains(&of_constant));
+        assert!(m.blocks[b].body.iter().any(|&k| matches!(m.insts[k as usize].op, Op::Bin(Bin::Xor, ..))));
     }
 
     #[test]
