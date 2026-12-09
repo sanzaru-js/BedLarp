@@ -12,7 +12,22 @@ fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
         .map(|f| std::ffi::CString::new(format!("SEM{}", f[0])).unwrap())
         .collect();
     let mut graphics = GraphicsState::default();
-    graphics.set_input_layout(names, fields.iter().copied());
+    // As the title's input layout record is read (`set` case 12).
+    graphics.names = names;
+    graphics.inputs = graphics
+        .names
+        .iter()
+        .zip(fields)
+        .map(|(name, f)| windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+            SemanticIndex: f[0],
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(crate::resource::pc_format(f[1]) as i32),
+            InputSlot: f[2],
+            AlignedByteOffset: f[3],
+            InputSlotClass: windows::Win32::Graphics::Direct3D12::D3D12_INPUT_CLASSIFICATION(f[4] as i32),
+            InstanceDataStepRate: f[5],
+        })
+        .collect();
     graphics
 }
 
