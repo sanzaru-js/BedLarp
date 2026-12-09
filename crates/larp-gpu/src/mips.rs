@@ -1770,7 +1770,30 @@ impl Store {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_with(target, cap, kept_wide())
+}
+
+/// `wide`: an eighth of the target, up to 1536 MiB ([`kept_wide`]); else a
+/// twenty-fourth, up to 512 MiB (#1256).
+fn kept_limit_with(target: u64, cap: Option<u64>, wide: bool) -> u64 {
+    let (share, most) = if wide { (8, 1536 << 20) } else { (24, 512 << 20) };
+    cap.unwrap_or_else(|| (target / share).clamp(128 << 20, most))
+}
+
+/// `LARP_KEPT_MIPS_WIDE` (default on; `0`/`off` = a twenty-fourth of the
+/// target up to 512 MiB, as #1256 brought): the kept mip textures' ceiling
+/// is an eighth of the card's target, up to 1536 MiB. On a 16 GB RX 9070 XT
+/// (target ~12.3 GB, use ~10.9 GB in the cruise) the 512 MiB ceiling was hit
+/// all the time: 5,000-8,000 kept textures dropped every 5 s, and as many mip
+/// changes not found in the store (read and sent again) as found in it,
+/// while the budget's trim never ran. 1536 MiB (`LARP_KEPT_MIPS_MB=1536`,
+/// 4 runs against 5 of the base, 2026-12-09) gave cruise_out p99 37.4 ms
+/// against 40.6, and 4.3 ms of preparing a frame against 5.1. The budget's
+/// trim still holds the card's use under its target. victory-bogdy V1.6
+/// (ddca1b9) turned this ceiling off by default for the same reason.
+fn kept_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_KEPT_MIPS_WIDE").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1929,15 +1952,24 @@ mod trim_policy_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit_with, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
-        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
-        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit_with(0, None, false), 128 << 20);
+        assert_eq!(kept_limit_with(7680 << 20, None, false), 320 << 20);
+        assert_eq!(kept_limit_with(u64::MAX, None, false), 512 << 20);
+        assert_eq!(kept_limit_with(7680 << 20, Some(0), false), 0);
+        assert_eq!(kept_limit_with(7680 << 20, Some(1024 << 20), false), 1024 << 20);
+    }
+
+    #[test]
+    fn the_wide_mip_ceiling_is_an_eighth_of_the_target_up_to_1536_mib() {
+        assert_eq!(kept_limit_with(0, None, true), 128 << 20);
+        assert_eq!(kept_limit_with(7680 << 20, None, true), 960 << 20);
+        assert_eq!(kept_limit_with(12332 << 20, None, true), 1536 << 20);
+        assert_eq!(kept_limit_with(u64::MAX, None, true), 1536 << 20);
+        assert_eq!(kept_limit_with(12332 << 20, Some(512 << 20), true), 512 << 20);
     }
 
     #[test]
