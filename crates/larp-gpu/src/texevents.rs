@@ -107,7 +107,10 @@ const BUFFER: u32 = 1;
 const BOUND: u64 = 256 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+/// (`crate::heaps::upload_arena`: 16 MiB, `LARP_UPLOAD_ARENA_MB=32` as before.)
+fn arena_len() -> u64 {
+    crate::heaps::upload_arena()
+}
 const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
@@ -1033,7 +1036,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, arena_len())?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
@@ -1055,7 +1058,7 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > arena_len()) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
@@ -1066,7 +1069,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`arena_len()` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }

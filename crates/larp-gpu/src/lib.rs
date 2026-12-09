@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod amdgen;
 mod askwhy;
+mod bogdy;
 mod texheap;
 mod barriers;
 mod byteviews;
