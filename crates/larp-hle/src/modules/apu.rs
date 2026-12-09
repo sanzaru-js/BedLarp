@@ -426,13 +426,20 @@ impl Stream {
         let (input, input_length) = (command.input, command.input_length);
         let (output, output_length) = (command.output, command.output_length);
         (result.input, result.input_length, result.output) = (input, input_length, output);
-        if input.is_null() || output.is_null() {
+        // A drain or `Flush` may come with no input (larpcity 01fc661, #2036):
+        // nothing is decoded then, the converter only gives what it holds.
+        if output.is_null() || (input_length > 0 && input.is_null()) {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+        let bytes: &[u8] = if input_length == 0 {
+            &[]
+        } else {
+            // SAFETY: the title's input in its connection memory, `input_length > 0`.
+            unsafe { std::slice::from_raw_parts(input, input_length as usize) }
+        };
         let frames: Vec<f32> = match &mut self.decoder {
+            Some(_) if bytes.is_empty() => Vec::new(),
             Some(decoder) => {
                 let mut pcm = vec![0f32; MAX_FRAMES * channels];
                 let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
