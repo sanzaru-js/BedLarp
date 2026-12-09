@@ -373,6 +373,32 @@ fn ours_status(target: Target) -> String {
     }
 }
 
+/// A settings file's text: UTF-16 by its byte order mark, else UTF-8 with
+/// any byte that is not (a code page's accented letter in a comment)
+/// replaced, and without a leading byte order mark. Read as strict UTF-8,
+/// such a file was refused whole: none of its values was used, and the
+/// menu's next change wrote it anew from what it had, nothing.
+/// Adapted from larpcity 5b09ca9 (GPL-3.0).
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(decode_text(&std::fs::read(path)?))
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| -> String {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
@@ -404,7 +430,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -910,6 +936,17 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_file_not_in_utf8_is_read_not_refused() {
+        // A code-page byte in a comment: the values around it are kept.
+        assert_eq!(decode_text(b"; caf\xe9\nfsr = on\n"), "; caf\u{FFFD}\nfsr = on\n");
+        // UTF-16 with its byte order mark (PowerShell 5's Out-File).
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("a = 1\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode_text(&utf16), "a = 1\n");
+        // UTF-8 with a byte order mark.
+        assert_eq!(decode_text(b"\xEF\xBB\xBFa = 1\n"), "a = 1\n");
+    }
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
