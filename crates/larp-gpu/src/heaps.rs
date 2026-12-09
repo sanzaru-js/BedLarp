@@ -102,7 +102,7 @@ impl Heap {
     }
 }
 
-/// `LARP_HEAP_HOLD_S` (default 60; `0` = as before): an extra empty heap of the
+/// `LARP_HEAP_HOLD_S` (default 0 = as before; e.g. 60 turns it on): an extra empty heap of the
 /// PC's memory (upload, read-back, shared) is released only once it has stayed
 /// empty this many seconds (by [`put_back`] or [`trim_idle`]), the newest empty
 /// one always kept; the card's heaps go as before. Streaming bursts made and
@@ -115,7 +115,7 @@ fn hold() -> Option<std::time::Duration> {
 }
 
 fn hold_of(asked: Option<&str>) -> Option<std::time::Duration> {
-    let secs = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60).min(3600);
+    let secs = asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(3600);
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
@@ -131,7 +131,7 @@ fn make_one() -> bool {
 /// One making of a heap per kind ([`make_one`]). Order: `MAKING` before `POOLS`.
 static MAKING: [Mutex<()>; 4] = [Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(())];
 
-/// `LARP_UPLOAD_ARENA_MB` (16 by default; `32` = as before): the upload buffers
+/// `LARP_UPLOAD_ARENA_MB` (32 by default = as before; `16` asks for the smaller arenas): the upload buffers
 /// the texture events and the pieces cut their memory from
 /// (`crate::texevents`, `crate::pieces`). 16 MiB fits the holes that other
 /// pieces leave in a 128 MiB heap, where 32 MiB made a new heap.
@@ -143,8 +143,8 @@ pub(crate) fn upload_arena() -> u64 {
 
 fn upload_arena_of(asked: Option<&str>) -> u64 {
     match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
-        Some(32) => 32 << 20,
-        _ => 16 << 20,
+        Some(16) => 16 << 20,
+        _ => 32 << 20,
     }
 }
 
@@ -593,19 +593,21 @@ mod hold_tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn hold_is_60_s_by_default_and_0_turns_it_off() {
-        assert_eq!(hold_of(None), Some(Duration::from_secs(60)));
-        assert_eq!(hold_of(Some("abc")), Some(Duration::from_secs(60)));
+    fn hold_is_off_by_default_and_on_when_asked() {
+        assert_eq!(hold_of(None), None);
+        assert_eq!(hold_of(Some("abc")), None);
+        assert_eq!(hold_of(Some("60")), Some(Duration::from_secs(60)));
         assert_eq!(hold_of(Some(" 5 ")), Some(Duration::from_secs(5)));
         assert_eq!(hold_of(Some("0")), None);
         assert_eq!(hold_of(Some("99999")), Some(Duration::from_secs(3600)));
     }
 
     #[test]
-    fn upload_arena_is_16_mib_unless_32_asked_and_divides_the_heap() {
-        assert_eq!(upload_arena_of(None), 16 << 20);
-        assert_eq!(upload_arena_of(Some("32")), 32 << 20);
-        assert_eq!(upload_arena_of(Some("64")), 16 << 20);
+    fn upload_arena_is_32_mib_unless_16_asked_and_divides_the_heap() {
+        assert_eq!(upload_arena_of(None), 32 << 20);
+        assert_eq!(upload_arena_of(Some("16")), 16 << 20);
+        assert_eq!(upload_arena_of(Some("64")), 32 << 20);
+        assert_eq!(HEAP % upload_arena_of(Some("16")), 0);
         assert_eq!(HEAP % upload_arena_of(None), 0);
     }
 

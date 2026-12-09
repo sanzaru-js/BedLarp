@@ -2860,6 +2860,12 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
+    match i {
+        FROM_KEPT => crate::bogdy::count(crate::bogdy::FOUND_KEPT, n),
+        FROM_SHOWN => crate::bogdy::count(crate::bogdy::FOUND_SHOWN, n),
+        NOT_FOUND => crate::bogdy::count(crate::bogdy::NOT_FOUND, n),
+        _ => {}
+    }
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]

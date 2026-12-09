@@ -18,7 +18,11 @@ pub(crate) const TRIM_YOUNG: usize = 4;
 /// Looks at the card's memory, those of them with the trim on.
 const LOOKS: usize = 5;
 const LOOKS_TRIMMING: usize = 6;
-const COUNTS: usize = 7;
+/// Changes of a mip handle answered from a kept texture, from a shown one, and not found (made anew).
+pub(crate) const FOUND_KEPT: usize = 7;
+pub(crate) const FOUND_SHOWN: usize = 8;
+pub(crate) const NOT_FOUND: usize = 9;
+const COUNTS: usize = 10;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// The last look's use, target and reserve, in MB; the most use seen in the window.
@@ -70,7 +74,7 @@ pub(crate) fn second() {
     });
     tracing::info!(
         "bogdy stats (5 s): card use {} MB (most {}), target {} MB, reserve {} MB, trim on in {} of {} looks; kept mip \
-         textures {} MB, dropped {} ({} for the budget, {} MB), smooth trim stopped by the frame cap {} and by a recent \
+         textures {} MB, dropped {} ({} for the budget, {} MB), changes answered from a kept one {}, a shown one {}, not found {}, smooth trim stopped by the frame cap {} and by a recent \
          keep {}; textures' heaps {tex}; placed-buffer heaps live {live}, made {made_now}, released {released_now} \
          (buffers placed {placed}, given back {given})",
         LAST[0].load(Relaxed),
@@ -83,6 +87,9 @@ pub(crate) fn second() {
         c[ALL_DROPS],
         c[BUDGET_DROPS],
         c[BUDGET_DROPPED_BYTES] >> 20,
+        c[FOUND_KEPT],
+        c[FOUND_SHOWN],
+        c[NOT_FOUND],
         c[TRIM_CAPPED],
         c[TRIM_YOUNG],
     );

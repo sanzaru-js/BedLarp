@@ -23,7 +23,7 @@
 #include "D3D12MemAlloc.h"
 
 // larp (LARP_TLSF_QUICK_REFUSE, set from src/texheap.rs, default on): see BlockMetadata_TLSF::CreateAllocationRequest.
-extern "C" { unsigned long larp_d3d12ma_quick_refuse = 1; }
+extern "C" { unsigned long larp_d3d12ma_quick_refuse = 0; }
 
 #include <combaseapi.h>
 #include <mutex>
