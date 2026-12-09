@@ -1051,4 +1051,47 @@ mod tests {
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
     }
+
+    /// Writes one line per program of the cache in `LARP_LIST_BENCH_DIR`, `<hash> <stage> <blake3 of its
+    /// DXIL>` (or `<hash> error`), sorted, to `LARP_DIGEST_OUT`, translated as on an AMD host with
+    /// 64-lane waves, on all cores. For comparing two builds of the translator (another `target-cpu`):
+    /// the same file means the same DXIL for every program. Reads the cache only.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn digest_translations_for_an_amd_host() {
+        use larp_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_LIST_BENCH_DIR"), std::env::var_os("LARP_DIGEST_OUT")) else {
+            return;
+        };
+        set_host_amd(true);
+        set_host_rdna2(false);
+        set_host_max_wave(64);
+        let bytes = std::fs::read(std::path::PathBuf::from(dir).join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let all: Vec<(&String, &[u8])> = stored.0.iter().map(|(short, (_, container, _))| (short, *container)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(2).max(1);
+        let mut lines: Vec<String> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((short, container)) = all.get(i) else { break };
+                            mine.push(match translate(container) {
+                                Ok(t) => format!("{short} {:?} {}", t.stage, blake3::hash(&t.dxil).to_hex()),
+                                Err(_) => format!("{short} error"),
+                            });
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        lines.sort();
+        std::fs::write(out, lines.join("\n") + "\n").unwrap();
+        println!("digested {} programs on {threads} threads", lines.len());
+    }
 }
