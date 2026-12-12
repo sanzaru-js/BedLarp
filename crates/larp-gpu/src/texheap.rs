@@ -59,6 +59,26 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    /// Non-zero (asked): the TLSF search's list indices start at the list count ([`quick_refuse`]).
+    static mut larp_d3d12ma_quick_refuse: u32;
+}
+
+/// `LARP_TLSF_QUICK_REFUSE` (default off = the allocator as released; `1`/`on` asks): a texture heap with
+/// no room for a placement says so at once. Each placed texture asks the pool's heaps in turn; in the
+/// allocator's TLSF search (`BlockMetadata_TLSF::CreateAllocationRequest`) the list indices started at
+/// 0, so a heap whose larger size classes held no block ended in a "full search" over every free block
+/// it has, each too small. Starting them at the list count (VulkanMemoryAllocator 59734bb, its issue
+/// #343) skips that walk; the block and offset found are the same. Port of larpcity/larp PR #3700, as
+/// taken by victory-bogdy V1.5 (b2558ce), GPL-3.0; the vendored D3D12MA is MIT.
+fn quick_refuse() {
+    let on = std::env::var("LARP_TLSF_QUICK_REFUSE").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+    // SAFETY: a plain store of a word the allocator reads; made before the allocator exists.
+    unsafe {
+        larp_d3d12ma_quick_refuse = u32::from(on);
+    }
+    if on {
+        tracing::info!("placed textures: a heap with no room refuses at once (LARP_TLSF_QUICK_REFUSE=1)");
+    }
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -78,6 +98,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            quick_refuse();
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {

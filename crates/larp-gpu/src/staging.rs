@@ -34,6 +34,30 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// A spare arena unused this long (ms) goes back when the trim is lazy
+/// ([`trim_lazy`]).
+const LAZY_IDLE_MS: u64 = 30_000;
+/// No arena goes back this long (ms) after one was added (lazy trim).
+const LAZY_GROWN_HOLD_MS: u64 = 30_000;
+
+/// `LARP_UPLOAD_TRIM_LAZY` (default on; `0`/`off` = a spare idle 5 s goes
+/// back, as #1256 brought): a spare arena goes back once idle 30 s, never
+/// within 30 s of an arena being added, and one spare always stays. In
+/// traffic that comes and goes the 5 s trim gave an arena back between two
+/// busy stretches and the next stretch made a 16 MiB upload buffer again on
+/// the uploading thread (made, pages faulted in, released, over and over).
+/// From victory-bogdy V1.6 (ddca1b9, `BOGDY_UPLOAD_TRIM_LAZY`), GPL-3.0;
+/// here it covers the fed heap's arenas too.
+fn trim_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_UPLOAD_TRIM_LAZY").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
+}
+
+/// Whether the lazy trim holds back: an arena was added (count `seen.0`,
+/// first seen at `seen.1`) less than [`LAZY_GROWN_HOLD_MS`] ago.
+fn held_after_growth(seen: (u64, u64), now: u64) -> bool {
+    seen.0 != 0 && now.saturating_sub(seen.1) < LAZY_GROWN_HOLD_MS
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -72,7 +96,11 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
+    }
+
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
     }
 }
 
@@ -86,6 +114,10 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Arenas added so far; and that count as [`Staging::trim`] last saw
+    /// it, with when it saw it grow (ms).
+    grown: u64,
+    grown_seen: (u64, u64),
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -97,7 +129,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, grown: 0, grown_seen: (0, 0) }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -151,6 +183,7 @@ impl Staging {
         } else {
             self.arenas[i] = arena;
         }
+        self.grown += 1;
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
@@ -204,10 +237,36 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.trim_with(finished, now, trim_lazy())
+    }
+
+    /// [`Staging::trim`], lazily ([`trim_lazy`]) or after 5 s as before.
+    fn trim_with(&mut self, finished: u64, now: u64, lazy: bool) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        if !lazy {
+            for (i, slot) in self.arenas.iter_mut().enumerate() {
+                if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+                    released.push(slot.take().unwrap().buffer);
+                }
+            }
+            return released;
+        }
+        if self.grown != self.grown_seen.0 {
+            self.grown_seen = (self.grown, now);
+        }
+        // Every spare's idle time is still noted, so one that stays idle
+        // goes once the hold is over.
+        let held = held_after_growth(self.grown_seen, now);
+        let current = self.current;
+        let mut spares = self.arenas.iter().enumerate().filter(|(i, a)| Some(*i) != current && a.is_some()).count();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) == current || slot.is_none() {
+                continue;
+            }
+            let expired = slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, LAZY_IDLE_MS));
+            if expired && !held && spares > 1 {
                 released.push(slot.take().unwrap().buffer);
+                spares -= 1;
             }
         }
         released
@@ -266,6 +325,18 @@ mod tests {
     }
 
     #[test]
+    fn the_lazy_trim_waits_thirty_idle_seconds_and_not_soon_after_growth() {
+        let mut usage = Usage { waiting: 0, sent_in: 3, idle_since: None };
+        assert!(!usage.expired_after(3, 1_000, LAZY_IDLE_MS));
+        assert!(!usage.expired_after(3, 1_000 + IDLE_MS, LAZY_IDLE_MS));
+        assert!(usage.expired_after(3, 1_000 + LAZY_IDLE_MS, LAZY_IDLE_MS));
+        assert!(!held_after_growth((0, 0), 5));
+        assert!(held_after_growth((2, 10_000), 10_000 + LAZY_GROWN_HOLD_MS - 1));
+        assert!(!held_after_growth((2, 10_000), 10_000 + LAZY_GROWN_HOLD_MS));
+        assert!(Staging::new("test", |_, _| {}).trim_with(0, 0, true).is_empty());
+    }
+
+    #[test]
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
@@ -279,11 +350,11 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim_with(7, IDLE_MS, false).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim_with(7, IDLE_MS * 2, false).is_empty());
+        assert!(staging.trim_with(8, IDLE_MS * 3, false).is_empty());
+        let released = staging.trim_with(8, IDLE_MS * 4, false);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);

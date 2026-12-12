@@ -792,6 +792,8 @@ struct Call {
     identity: usize,
     state: Mutex<CallState>,
     finished: Condvar,
+    /// When the call began, for the stall watch ([`stall_report`]).
+    begun: Instant,
 }
 
 impl Call {
@@ -851,6 +853,7 @@ pub fn XAsyncBegin(
         identity: identity as usize,
         state: Mutex::default(),
         finished: Condvar::new(),
+        begun: Instant::now(),
     });
     {
         let mut calls = lock(&CALLS);
@@ -868,6 +871,43 @@ pub fn XAsyncBegin(
         XAsyncComplete(block, hr, 0);
     }
     S_OK
+}
+
+/// The stall watch's look at the async calls (`crate::stallwatch`): those
+/// begun `after` ms ago or more and not completed.
+pub(crate) fn stall_report(after: u64, period: u64, lines: &mut Vec<String>) {
+    use crate::stallwatch::{due, secs};
+    /// Calls said per look; the rest are counted.
+    const SAID: usize = 8;
+    let mut pending = Vec::new();
+    {
+        let calls = lock(&CALLS);
+        for (&block, call) in calls.iter() {
+            // A call being completed holds its state; it is not pending.
+            let Ok(state) = call.state.try_lock() else {
+                continue;
+            };
+            if state.done || state.completing {
+                continue;
+            }
+            let age = call.begun.elapsed().as_millis() as u64;
+            if due(age, after, period) {
+                pending.push((age, block, call.identity, call.provider as usize));
+            }
+        }
+    }
+    pending.sort_unstable_by(|a, b| b.cmp(a));
+    for &(age, block, identity, provider) in pending.iter().take(SAID) {
+        lines.push(format!(
+            "async call pending for {}: block {block:#x}, identity {}, provider {}",
+            secs(age),
+            crate::stallwatch::place(identity),
+            crate::stallwatch::place(provider),
+        ));
+    }
+    if pending.len() > SAID {
+        lines.push(format!("and {} more async calls pending as long", pending.len() - SAID));
+    }
 }
 
 /// Queues the provider's `DoWork` on the block's work port.

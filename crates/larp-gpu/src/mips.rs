@@ -1582,6 +1582,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The title frame it was last kept in ([`TrimPolicy::min_age`]).
+    kept_at: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1602,6 +1604,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// The use went past the trim's start line and has not come down to its
+    /// stop line since ([`TrimPolicy`]).
+    trimming: bool,
 }
 
 impl Store {
@@ -1651,7 +1656,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_at: 0, hashes });
         true
     }
 
@@ -1669,7 +1674,7 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.bytes, s.kept_at) = (self.tick, bytes, crate::frame::current());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1703,16 +1708,40 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let policy = trim_policy();
+        let (asked, urgent) = trim_goal(policy, &mut self.trimming, f.used, f.target(), f.reserve());
+        crate::bogdy::trim_look(f.used, f.target(), f.reserve(), self.trimming);
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        let (mut count, mut dropped) = (0u32, 0u64);
         while free < asked {
+            if !urgent {
+                if count >= policy.frame_count || dropped >= policy.frame_bytes {
+                    crate::bogdy::count(crate::bogdy::TRIM_CAPPED, 1);
+                    break;
+                }
+                if self.oldest_kept_at().is_some_and(|at| frame.saturating_sub(at) < policy.min_age) {
+                    crate::bogdy::count(crate::bogdy::TRIM_YOUNG, 1);
+                    break;
+                }
+            }
             let Some(bytes) = self.drop_oldest(frame) else { break };
+            crate::bogdy::count(crate::bogdy::BUDGET_DROPS, 1);
+            crate::bogdy::count(crate::bogdy::BUDGET_DROPPED_BYTES, bytes);
             free += bytes;
+            count += 1;
+            dropped += bytes;
         }
+    }
+
+    /// The frame the least recently kept texture was kept in; none with
+    /// nothing kept.
+    fn oldest_kept_at(&self) -> Option<u64> {
+        let (_, name) = self.kept.first_key_value()?;
+        self.by_name.get(name).map(|s| s.kept_at)
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1732,6 +1761,7 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
+        crate::bogdy::count(crate::bogdy::ALL_DROPS, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -1740,7 +1770,30 @@ impl Store {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_with(target, cap, kept_wide())
+}
+
+/// `wide`: an eighth of the target, up to 1536 MiB ([`kept_wide`]); else a
+/// twenty-fourth, up to 512 MiB (#1256).
+fn kept_limit_with(target: u64, cap: Option<u64>, wide: bool) -> u64 {
+    let (share, most) = if wide { (8, 1536 << 20) } else { (24, 512 << 20) };
+    cap.unwrap_or_else(|| (target / share).clamp(128 << 20, most))
+}
+
+/// `LARP_KEPT_MIPS_WIDE` (default on; `0`/`off` = a twenty-fourth of the
+/// target up to 512 MiB, as #1256 brought): the kept mip textures' ceiling
+/// is an eighth of the card's target, up to 1536 MiB. On a 16 GB RX 9070 XT
+/// (target ~12.3 GB, use ~10.9 GB in the cruise) the 512 MiB ceiling was hit
+/// all the time: 5,000-8,000 kept textures dropped every 5 s, and as many mip
+/// changes not found in the store (read and sent again) as found in it,
+/// while the budget's trim never ran. 1536 MiB (`LARP_KEPT_MIPS_MB=1536`,
+/// 4 runs against 5 of the base, 2026-12-09) gave cruise_out p99 37.4 ms
+/// against 40.6, and 4.3 ms of preparing a frame against 5.1. The budget's
+/// trim still holds the card's use under its target. victory-bogdy V1.6
+/// (ddca1b9) turned this ceiling off by default for the same reason.
+fn kept_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_KEPT_MIPS_WIDE").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1760,17 +1813,163 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+/// How [`Store::trim`] drops kept textures for the card's budget. From
+/// victory-bogdy V1.5 (b2558ce, `BOGDY_TRIM_SMOOTH`, GPL-3.0), adapted: the
+/// empty-heap give-back is not taken (D3D12 Memory Allocator gives back all
+/// but one empty heap a pool by itself).
+///
+/// As before (`LARP_TRIM_SMOOTH=0`): the heaps' free space is held at the use
+/// plus the reserve less the target from the moment the use passes the target
+/// less the reserve, as many dropped in one frame as that takes. Since a
+/// dropped texture frees space inside a heap and a heap goes back only when
+/// empty, the use does not come down: once other memory pushed it past that
+/// line, the kept textures are held near none for the rest of the run, and
+/// each one shown again is made and uploaded anew (bogdy's run: 1,500-3,700
+/// drops in 5 s, 69% of the frames over 100 ms in those windows).
+///
+/// Smooth (`LARP_TRIM_SMOOTH=1`): trimming starts when the use passes the
+/// target and stops once it is back at the target less `hysteresis`; while on,
+/// the heaps' free space is held at the use less that stop line. A frame drops
+/// at most `frame_count` textures and `frame_bytes`, and none kept fewer than
+/// `min_age` frames ago, unless the use is past the target by half the reserve
+/// (then as before). The kept textures' own ceiling ([`kept_limit`]) holds as
+/// before either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrimPolicy {
+    pub(crate) smooth: bool,
+    pub(crate) hysteresis: u64,
+    pub(crate) frame_count: u32,
+    pub(crate) frame_bytes: u64,
+    pub(crate) min_age: u64,
+}
+
+impl TrimPolicy {
+    /// bogdy V1.5's figures: 256 MB, 32 textures, 64 MB, 120 frames; smooth
+    /// only when asked here.
+    const DEFAULT: TrimPolicy =
+        TrimPolicy { smooth: false, hysteresis: 256 << 20, frame_count: 32, frame_bytes: 64 << 20, min_age: 120 };
+}
+
+/// The policy from `LARP_TRIM_SMOOTH` (`1`/`on`: smooth), `LARP_TRIM_HYST_MB`,
+/// `LARP_TRIM_FRAME_COUNT`, `LARP_TRIM_FRAME_MB` and `LARP_TRIM_MIN_AGE`
+/// (frames), each read by `var`; an unreadable value keeps the default.
+fn parse_trim_policy(var: impl Fn(&str) -> Option<String>) -> TrimPolicy {
+    let d = TrimPolicy::DEFAULT;
+    let num = |name: &str| var(name).and_then(|v| v.trim().parse::<u64>().ok());
+    TrimPolicy {
+        smooth: var("LARP_TRIM_SMOOTH").is_some_and(|v| matches!(v.trim(), "1" | "on")),
+        hysteresis: num("LARP_TRIM_HYST_MB").map_or(d.hysteresis, |mb| mb.min(4096) << 20),
+        frame_count: num("LARP_TRIM_FRAME_COUNT").map_or(d.frame_count, |n| n.clamp(1, 100_000) as u32),
+        frame_bytes: num("LARP_TRIM_FRAME_MB").map_or(d.frame_bytes, |mb| mb.clamp(1, 65_536) << 20),
+        min_age: num("LARP_TRIM_MIN_AGE").map_or(d.min_age, |n| n.min(100_000)),
+    }
+}
+
+pub(crate) fn trim_policy() -> &'static TrimPolicy {
+    static POLICY: std::sync::OnceLock<TrimPolicy> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        let p = parse_trim_policy(|name| std::env::var(name).ok());
+        if p.smooth {
+            tracing::info!(
+                hysteresis_mb = p.hysteresis >> 20,
+                frame_count = p.frame_count,
+                frame_mb = p.frame_bytes >> 20,
+                min_age_frames = p.min_age,
+                "kept mip textures: trimmed from the target down to the target less the hysteresis, a few a frame, \
+                 none kept recently (LARP_TRIM_SMOOTH)"
+            );
+        }
+        p
+    })
+}
+
+/// The heaps' free space [`Store::trim`] asks for with the card's use `used`,
+/// its `target` and `reserve` (`crate::cardmem::Figures`), and whether it is
+/// urgent (no per-frame cap, no least age); `trimming` is the hysteresis'
+/// state, carried from frame to frame ([`TrimPolicy`]).
+fn trim_goal(p: &TrimPolicy, trimming: &mut bool, used: u64, target: u64, reserve: u64) -> (u64, bool) {
+    if !p.smooth {
+        let asked = used.saturating_add(reserve).saturating_sub(target);
+        *trimming = asked > 0;
+        return (asked, true);
+    }
+    let stop = target.saturating_sub(p.hysteresis);
+    if used > target {
+        *trimming = true;
+    } else if used <= stop {
+        *trimming = false;
+    }
+    if !*trimming {
+        return (0, false);
+    }
+    (used.saturating_sub(stop), used > target + reserve / 2)
+}
+
+#[cfg(test)]
+mod trim_policy_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn trims_as_before_unless_smooth() {
+        let p = TrimPolicy::DEFAULT;
+        let mut on = false;
+        assert_eq!(trim_goal(&p, &mut on, 12_000 * MB, 13_000 * MB, 900 * MB), (0, true));
+        assert_eq!(trim_goal(&p, &mut on, 12_500 * MB, 13_000 * MB, 900 * MB), (400 * MB, true));
+    }
+
+    #[test]
+    fn smooth_starts_above_the_target_and_stops_at_the_lower_line() {
+        let p = TrimPolicy { smooth: true, ..TrimPolicy::DEFAULT };
+        let mut on = false;
+        assert_eq!(trim_goal(&p, &mut on, 12_500 * MB, 13_000 * MB, 900 * MB), (0, false));
+        assert_eq!(trim_goal(&p, &mut on, 13_100 * MB, 13_000 * MB, 900 * MB), (356 * MB, false));
+        assert!(on);
+        assert_eq!(trim_goal(&p, &mut on, 12_900 * MB, 13_000 * MB, 900 * MB), (156 * MB, false));
+        assert_eq!(trim_goal(&p, &mut on, 12_744 * MB, 13_000 * MB, 900 * MB), (0, false));
+        assert_eq!(trim_goal(&p, &mut on, 12_900 * MB, 13_000 * MB, 900 * MB), (0, false));
+        assert!(trim_goal(&p, &mut on, 13_451 * MB, 13_000 * MB, 900 * MB).1);
+    }
+
+    #[test]
+    fn reads_the_switches_and_keeps_defaults_for_unreadable_values() {
+        assert_eq!(parse_trim_policy(|_| None), TrimPolicy::DEFAULT);
+        let set = parse_trim_policy(|name| {
+            match name {
+                "LARP_TRIM_SMOOTH" => Some("1"),
+                "LARP_TRIM_HYST_MB" => Some("512"),
+                "LARP_TRIM_FRAME_COUNT" => Some("0"),
+                "LARP_TRIM_FRAME_MB" => Some("lots"),
+                "LARP_TRIM_MIN_AGE" => Some(" 60 "),
+                _ => None,
+            }
+            .map(str::to_owned)
+        });
+        assert_eq!(set, TrimPolicy { smooth: true, hysteresis: 512 * MB, frame_count: 1, frame_bytes: 64 * MB, min_age: 60 });
+    }
+}
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit_with, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
-        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
-        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit_with(0, None, false), 128 << 20);
+        assert_eq!(kept_limit_with(7680 << 20, None, false), 320 << 20);
+        assert_eq!(kept_limit_with(u64::MAX, None, false), 512 << 20);
+        assert_eq!(kept_limit_with(7680 << 20, Some(0), false), 0);
+        assert_eq!(kept_limit_with(7680 << 20, Some(1024 << 20), false), 1024 << 20);
+    }
+
+    #[test]
+    fn the_wide_mip_ceiling_is_an_eighth_of_the_target_up_to_1536_mib() {
+        assert_eq!(kept_limit_with(0, None, true), 128 << 20);
+        assert_eq!(kept_limit_with(7680 << 20, None, true), 960 << 20);
+        assert_eq!(kept_limit_with(12332 << 20, None, true), 1536 << 20);
+        assert_eq!(kept_limit_with(u64::MAX, None, true), 1536 << 20);
+        assert_eq!(kept_limit_with(12332 << 20, Some(512 << 20), true), 512 << 20);
     }
 
     #[test]
@@ -1791,10 +1990,36 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory: at the first submission of each
+/// title frame (`Host::mips_send`).
+///
+/// `LARP_TRIM_ONCE` (default on; `0` = at every submission, as before): the
+/// submissions after the first of a title frame do not take the handles' lock
+/// for it. [`Store::trim`] looks at the card once a frame anyway, and
+/// [`Store::release`] trims at each texture it keeps, so only the lock wait
+/// goes (bogdy saw one submission wait 17 ms on it while a loaded texture's
+/// update held it). gamingwithhomie/larp PR #3035, as taken by victory-bogdy
+/// V1.4 (78428f5), GPL-3.0.
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_TRIM_ONCE").map_or(true, |v| !matches!(v.trim(), "0" | "off"))) {
+        with_mips(|m| m.store.trim());
+        return;
+    }
+    /// The latest title frame a submission looked in, plus one.
+    static TRIMMED: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if TRIMMED.load(Relaxed) > frame {
+        return;
+    }
+    with_mips(|m| {
+        // The frame may have gone on, or another submission looked, while this waited for the lock.
+        let frame = crate::frame::current();
+        if TRIMMED.load(Relaxed) <= frame {
+            m.store.trim();
+            TRIMMED.store(frame + 1, Relaxed);
+        }
+    });
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -2667,6 +2892,12 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 #[inline]
 fn add(i: usize, n: u64) {
+    match i {
+        FROM_KEPT => crate::bogdy::count(crate::bogdy::FOUND_KEPT, n),
+        FROM_SHOWN => crate::bogdy::count(crate::bogdy::FOUND_SHOWN, n),
+        NOT_FOUND => crate::bogdy::count(crate::bogdy::NOT_FOUND, n),
+        _ => {}
+    }
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]

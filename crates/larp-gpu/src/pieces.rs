@@ -136,7 +136,10 @@ const OWN: u64 = LARGE / 2;
 const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
-const UPLOAD: u64 = 32 << 20;
+/// (`crate::heaps::upload_arena`: 16 MiB, `LARP_UPLOAD_ARENA_MB=32` as before.)
+fn upload_len() -> u64 {
+    crate::heaps::upload_arena()
+}
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
@@ -550,7 +553,7 @@ impl State {
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > upload_len()) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -561,7 +564,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
+        // SAFETY: inside the upload buffer's mapping (`upload_len()` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -593,7 +596,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_len())?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }

@@ -257,7 +257,11 @@ const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 /// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY=1`).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    // (`LARP_FSR_FG_PROXY_OFF=1`: a test run's way past a launcher that sets the switch.)
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1")
+            && !std::env::var("LARP_FSR_FG_PROXY_OFF").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
@@ -292,11 +296,16 @@ pub(crate) fn wrap(
     let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else { return Err(Some(swap_chain)) };
     drop(swap_chain);
     let offered = ffx::versions(ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
-    let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
+    // Unless it names one itself, the swap chain is of the line asked of the frame generation
+    // (`LARP_FSR_FG_VERSION=4.0`: the 4.0 swap chain with the 4.0 generation): the pair AMD ships.
+    let named = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("default"));
+    let wanted = named("LARP_FSR_SWAPCHAIN_VERSION").or_else(|| named("LARP_FSR_FG_VERSION"));
     let pick = match &wanted {
         Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
         // 3.1 unless asked: on an RX 9070 XT the 4.0 swap chain took the card down as its frame
-        // generation context was made (a player's log, 4.5); 3.1.7 is the one tested.
+        // generation context was made (a player's log, 4.5); 3.1.7 is the one tested. (That log
+        // was from before a frame's inputs waited for the Present of the frame before,
+        // `crate::dlssfg`: 4.0 asks for that order. With it 4.0.0 and 4.0.2 ran on an RX 9070 XT.)
         None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
     tracing::info!(
@@ -342,11 +351,38 @@ pub(crate) fn wrap(
 /// context, whose handle is the user context.
 unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_void) -> u32 {
     let Some(api) = ffx::api() else { return ffx::ERROR };
+    // Whose frame it generates, against the last one configured and prepared: the context
+    // keeps one frame's colour without the interface and motion, the last given.
+    // SAFETY: the runtime's description, live through the call.
+    if unsafe { (*params).kind } == ffx::DISPATCH_FRAMEGENERATION {
+        // SAFETY: as above; a generation's description.
+        let frame = unsafe { (*params.cast::<Generate>()).frame };
+        CALLBACKS.fetch_add(1, Relaxed);
+        let late = frame != LAST_GIVEN.load(Relaxed);
+        if late {
+            CALLBACKS_LATE.fetch_add(1, Relaxed);
+        }
+        if crate::fgdump::on() {
+            let mut lates = LATES.lock().unwrap_or_else(|e| e.into_inner());
+            if lates.len() >= 8 {
+                lates.pop_front();
+            }
+            lates.push_back(late);
+        }
+    }
     let mut handle: ffx::Context = context;
     // SAFETY: the runtime's description and a live context of ours (the
     // swap chain is told to stop calling before it is destroyed).
     unsafe { (api.dispatch)(&mut handle, params) }
 }
+
+/// The number of the last frame configured and prepared under AMD's swap chain; its
+/// generation callbacks, and those of them that came once a later frame had been given.
+static LAST_GIVEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static CALLBACKS_LATE: AtomicU64 = AtomicU64::new(0);
+/// For the pictures saved (`crate::fgdump`): whether each generation not shown yet was one of those.
+static LATES: std::sync::Mutex<std::collections::VecDeque<bool>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
 /// The planes the layer draws over the title's picture (its interface),
 /// for AMD's swap chain's present callback to draw over every picture it
@@ -445,8 +481,10 @@ fn count_shown() {
     let seconds = now.duration_since(*start).as_secs_f64();
     if seconds >= 5.0 {
         tracing::info!(
-            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated)",
-            f64::from(*n) / seconds
+            "FSR frame generation: AMD's swap chain showed {:.1} pictures a second (real and generated); {} generations, {}              of them recorded after the next frame's inputs were given",
+            f64::from(*n) / seconds,
+            CALLBACKS.swap(0, Relaxed),
+            CALLBACKS_LATE.swap(0, Relaxed)
         );
         *held = Some((now, 0));
     }
@@ -483,6 +521,10 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         }
     };
     to(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if crate::fgdump::on() {
+        let late = p.generated && LATES.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or(false);
+        crate::fgdump::shown(&host.device, list, current, if late { "genlate" } else if p.generated { "gen" } else { "real" });
+    }
     to(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
     // SAFETY: as above.
     unsafe { list.CopyResource(output, current) };
@@ -674,6 +716,7 @@ impl Context {
         };
         if onto {
             self.configured_onto.store(f.swap_chain as usize, Relaxed);
+            LAST_GIVEN.store(frame, Relaxed);
         }
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.

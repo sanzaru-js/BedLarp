@@ -22,6 +22,9 @@
 
 #include "D3D12MemAlloc.h"
 
+// larp (LARP_TLSF_QUICK_REFUSE, set from src/texheap.rs, default on): see BlockMetadata_TLSF::CreateAllocationRequest.
+extern "C" { unsigned long larp_d3d12ma_quick_refuse = 0; }
+
 #include <combaseapi.h>
 #include <mutex>
 #include <algorithm>
@@ -4875,8 +4878,13 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // larp (LARP_TLSF_QUICK_REFUSE; larpcity/larp PR #3700, via victory-bogdy V1.5 b2558ce, GPL-3.0):
+    // m_ListsCount, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for the same
+    // function. FindFreeBlock leaves the index alone when no list of a larger size class holds a block, and
+    // from 0 the full search at the end then walked every free block of the heap, each too small. Same
+    // results; a full heap says so at once.
+    UINT32 nextListIndex = larp_d3d12ma_quick_refuse ? m_ListsCount : 0;
+    UINT32 prevListIndex = larp_d3d12ma_quick_refuse ? m_ListsCount : 0;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

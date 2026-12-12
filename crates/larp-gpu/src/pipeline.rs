@@ -650,6 +650,24 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// `LARP_AMD_SKIPS=proven`: see `make::amd_proven_learned`; call before the shader cache is opened.
+pub fn amd_proven_learned(shader_cache_dir: &std::path::Path) {
+    make::amd_proven_learned(shader_cache_dir);
+}
+
+/// Whether the title pipeline `this` has a shader with hash `hash` (`LARP_MESH_WATCH`).
+pub(crate) fn has_shader(this: This, hash: &str) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(hash))
+}
+
+/// The hashes of the title pipeline's shaders, `+` between them.
+pub(crate) fn shader_hashes(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    pipeline(this).shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]

@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
-use crate::{HleModule, hle_export, runtime};
+use crate::{HleModule, hle_export, runtime, stallwatch};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
@@ -163,11 +163,80 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
     )
 }
 
+// `LARP_STALL_WATCH` (`crate::stallwatch`): the title's waits note what
+// they wait for and where they were called from. Installed only while the
+// watch is on, in place of the hooks above (which they call).
+
+/// `WaitForSingleObject(handle, ms)`: the return address is on the stack
+/// only here, before any frame of ours.
+#[unsafe(naked)]
+extern "system" fn wait_single_watched(_handle: HANDLE, _ms: u32) -> u32 {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym wait_single_from)
+}
+
+extern "system" fn wait_single_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
+    let entered = stallwatch::enter(stallwatch::Kind::Wait, handle as usize, u64::from(timeout_ms), caller);
+    let result = WaitForSingleObject(handle, timeout_ms);
+    if let Some(entered) = entered {
+        entered.leave(result == WAIT_TIMEOUT, result);
+    }
+    result
+}
+
+/// `WaitForSingleObjectEx(handle, ms, alertable)`, as above.
+#[unsafe(naked)]
+extern "system" fn wait_single_ex_watched(_handle: HANDLE, _ms: u32, _alertable: i32) -> u32 {
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym wait_single_ex_from)
+}
+
+extern "system" fn wait_single_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
+    /// `WAIT_IO_COMPLETION`: an alertable wait ran an APC; the title waits again.
+    const WAIT_IO_COMPLETION: u32 = 0xC0;
+    let entered = stallwatch::enter(stallwatch::Kind::WaitEx, handle as usize, u64::from(timeout_ms), caller);
+    let result = WaitForSingleObjectEx(handle, timeout_ms, alertable);
+    if let Some(entered) = entered {
+        entered.leave(result == WAIT_TIMEOUT || result == WAIT_IO_COMPLETION, result);
+    }
+    result
+}
+
+/// `WaitForMultipleObjects(count, handles, all, ms)`: four register
+/// arguments leave none for the return address, so the stack is walked one
+/// frame (the title makes this call rarely).
+extern "system" fn wait_multiple_watched(count: u32, handles: *const HANDLE, all: i32, timeout_ms: u32) -> u32 {
+    let mut caller: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: one frame above this one, into a local.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 1, &mut caller, std::ptr::null_mut())
+    };
+    // SAFETY: the title passes `count` handles (null tolerated).
+    let first = if handles.is_null() || count == 0 { 0 } else { (unsafe { *handles }) as usize };
+    let entered = stallwatch::enter(
+        stallwatch::Kind::WaitMultiple,
+        first,
+        u64::from(count) << 32 | u64::from(timeout_ms),
+        caller as usize,
+    );
+    // SAFETY: the title's own arguments, passed on.
+    let result =
+        unsafe { windows_sys::Win32::System::Threading::WaitForMultipleObjects(count, handles, all, timeout_ms) };
+    if let Some(entered) = entered {
+        entered.leave(result == WAIT_TIMEOUT, result);
+    }
+    result
+}
+
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
-    // Do not install wait hooks at all unless explicitly enabled. The default
-    // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if stallwatch::enabled() {
+        // The watched waits call the hooks below, which poll only if asked.
+        let watched = |name, address: usize| crate::HleExport { name, address };
+        exports.push(watched("WaitForSingleObject", wait_single_watched as *const () as usize));
+        exports.push(watched("WaitForSingleObjectEx", wait_single_ex_watched as *const () as usize));
+        exports.push(watched("WaitForMultipleObjects", wait_multiple_watched as *const () as usize));
+    } else if wait_spin_us() != 0 {
+        // Do not install wait hooks at all unless explicitly enabled. The default
+        // path therefore adds no per-wait branch or atomic read.
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }
@@ -354,6 +423,31 @@ mod tests {
         signaler.join().expect("event signaler thread");
 
         // SAFETY: close the handle created above after the signaler has joined.
+        assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    /// The watched hooks as the title calls them: the return address taken
+    /// off the stack, the wait itself unchanged.
+    #[test]
+    fn watched_waits_return_what_the_host_wait_returns() {
+        // SAFETY: create, signal and close an event owned by this test.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        assert_eq!(wait_single_watched(event, 1), WAIT_TIMEOUT);
+        assert_eq!(wait_single_ex_watched(event, 1, 0), WAIT_TIMEOUT);
+        assert_eq!(wait_multiple_watched(1, &event, 0, 1), WAIT_TIMEOUT);
+        // SAFETY: the event is valid until CloseHandle below.
+        assert_ne!(unsafe { SetEvent(event) }, 0);
+        assert_eq!(wait_single_watched(event, u32::MAX), WAIT_OBJECT_0);
+        // SAFETY: as above.
+        assert_ne!(unsafe { SetEvent(event) }, 0);
+        assert_eq!(wait_single_ex_watched(event, u32::MAX, 1), WAIT_OBJECT_0);
+        // SAFETY: as above.
+        assert_ne!(unsafe { SetEvent(event) }, 0);
+        assert_eq!(wait_multiple_watched(1, &event, 1, u32::MAX), WAIT_OBJECT_0);
+        // The auto-reset signal was taken once each time.
+        assert_eq!(wait_single_watched(event, 0), WAIT_TIMEOUT);
+        // SAFETY: close the handle created above.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
     }
 }

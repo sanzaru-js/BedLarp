@@ -977,6 +977,53 @@ mod tests {
         println!("pixel programs in the live-quads form: {form}; dxil {bytes_live} -> {bytes_left} bytes in all");
     }
 
+    /// Makes, on this machine's card and driver, the host pipelines of the listed creations that name
+    /// one of the programs in `LARP_MAKE_PROGRAMS` (16-hex hashes, commas), from the cache in
+    /// `LARP_LIST_BENCH_DIR`: the title's own stages and graphics state, and the quad mask variant
+    /// with `LARP_MAKE_QUADS=1`. For trying offline whether the driver's compiler takes a program the
+    /// run leaves out (`make::left_out`): a compiler crash ends the test's process.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache; makes host pipelines"]
+    fn make_listed_pipelines_naming() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let wanted = std::env::var("LARP_MAKE_PROGRAMS").unwrap_or_default().to_ascii_lowercase();
+        let quads = std::env::var_os("LARP_MAKE_QUADS").is_some_and(|v| v == "1");
+        let recipes = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        // As `larp run` at its start: the replacement shaders (`LARP_SHADER_REPLACE` names the folder).
+        crate::shader_replace::open().unwrap();
+        assert!(crate::host::host().is_some(), "no D3D12 device");
+        let (mut made, mut failed) = (0usize, 0usize);
+        for r in &recipes {
+            if !r.shaders.iter().any(|(_, h)| wanted.split(',').any(|w| w.trim() == h.as_str())) {
+                continue;
+            }
+            let shaders: Vec<Arc<Shader>> =
+                r.shaders.iter().filter_map(|(stage, short)| stored.resolve(stage, short)).collect();
+            let graphics = r.graphics();
+            for quad in [false, true] {
+                if quad && !quads {
+                    continue;
+                }
+                use std::io::Write;
+                print!("{} {:?} quad={quad}: ", r.key(), r.shaders);
+                let _ = std::io::stdout().flush();
+                match super::super::host::HostPipeline::new(&shaders, graphics.as_deref(), quad) {
+                    Some(_) => {
+                        made += 1;
+                        println!("made");
+                    }
+                    None => {
+                        failed += 1;
+                        println!("NOT made");
+                    }
+                }
+            }
+        }
+        println!("made {made}, not made {failed}");
+    }
+
     #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {
@@ -1003,5 +1050,48 @@ mod tests {
             assert_eq!(expected.get_or_insert(digest), &digest);
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    /// Writes one line per program of the cache in `LARP_LIST_BENCH_DIR`, `<hash> <stage> <blake3 of its
+    /// DXIL>` (or `<hash> error`), sorted, to `LARP_DIGEST_OUT`, translated as on an AMD host with
+    /// 64-lane waves, on all cores. For comparing two builds of the translator (another `target-cpu`):
+    /// the same file means the same DXIL for every program. Reads the cache only.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn digest_translations_for_an_amd_host() {
+        use larp_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        let (Some(dir), Some(out)) = (std::env::var_os("LARP_LIST_BENCH_DIR"), std::env::var_os("LARP_DIGEST_OUT")) else {
+            return;
+        };
+        set_host_amd(true);
+        set_host_rdna2(false);
+        set_host_max_wave(64);
+        let bytes = std::fs::read(std::path::PathBuf::from(dir).join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        let all: Vec<(&String, &[u8])> = stored.0.iter().map(|(short, (_, container, _))| (short, *container)).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(2).max(1);
+        let mut lines: Vec<String> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((short, container)) = all.get(i) else { break };
+                            mine.push(match translate(container) {
+                                Ok(t) => format!("{short} {:?} {}", t.stage, blake3::hash(&t.dxil).to_hex()),
+                                Err(_) => format!("{short} error"),
+                            });
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        lines.sort();
+        std::fs::write(out, lines.join("\n") + "\n").unwrap();
+        println!("digested {} programs on {threads} threads", lines.len());
     }
 }
